@@ -1,0 +1,15 @@
+{
+  "name": "opencode-media-input",
+  "description": "OpenCode plugin for native video and audio input and sampled video frames on image-capable models.",
+  "repository": { "type": "git", "url": "https://github.com/lawzava/opencode-media-input.git" },
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": { "./server": "./server.js" },
+  "files": ["server.js", "media.js"],
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test test/*.test.js test/standalone.js",
+    "test:e2e": "node --test test/standalone.js"
+  }
+}

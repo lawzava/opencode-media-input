@@ -1,0 +1,194 @@
+import { createHash, randomUUID } from "node:crypto"
+import * as zlib from "node:zlib"
+import { promisify } from "node:util"
+import { mp4, sample } from "./media.js"
+
+const text = text => ({ type: "text", text })
+const key = e => JSON.stringify([e.sessionID, e.model.providerID, e.model.id, e.model.variant])
+const protectedModel = /claude|gemini|anthropic|generate-content|google-vertex/i
+
+function route(model, options) {
+  const { providerID, id, modelID, family, name, package: pkg = "" } = model
+  const names = [providerID, model.canonical, id, modelID, family, name, pkg].join(" ")
+  if (protectedModel.test(names)) return
+  const supports = kind => model.capabilities.input.some(s => s === kind || s.startsWith(`${kind}/`))
+  const api = options.routes?.[`${providerID}/${id}`] ??
+    (/\bmimo\b/i.test(names) ? "chat" : /\bmuse\b/i.test(names) ? "responses" : undefined)
+  if (api === "off") return
+  const chat = /\/(?:chat|chat-completions|openai-compatible)$/.test(pkg)
+  const responses = /\/(?:responses|openai|meta)$/.test(pkg)
+  if (supports("video")) {
+    if (api === "chat" && !responses && !pkg.includes("interactions")) return { api, audio: supports("audio") }
+    if (api === "responses" && !chat) return { api }
+  } else if (supports("image")) {
+    // OpenCode filters audio out of Chat Completions after the context hook.
+    return { audio: supports("audio") && (responses || (!chat && api === "responses")) }
+  }
+}
+
+function inline(part, limit) {
+  const source = part.media?.source
+  if (source?.type === "bytes") {
+    if (source.data.byteLength > limit) throw new RangeError()
+    if (source.data.byteLength) return Buffer.from(source.data)
+  }
+  const data = source?.type === "base64" ? source.data : part.uri?.replace(/^data:[^,]*;base64,/i, "")
+  if (data?.length > 4 * Math.ceil(limit / 3)) throw new RangeError()
+  if (!data || data.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw new Error()
+  const bytes = Buffer.from(data, "base64")
+  if (bytes.length > limit) throw new RangeError()
+  return bytes
+}
+
+async function transform(part, state, callID) {
+  const mime = (part.media?.mediaType ?? part.mime ?? "").split(";")[0].toLowerCase()
+  const audio = mime.startsWith("audio/")
+  if (!mime.startsWith("video/") && !(audio && state.api === "chat" && state.audio)) return [part]
+  let bytes
+  try {
+    bytes = inline(part, state.limit)
+  } catch (error) {
+    return [text(error instanceof RangeError ? "Media exceeds the file size limit." : "Media requires valid inline data.")]
+  }
+  const hash = createHash("sha256").update(bytes).digest("hex")
+  if (state.rejected.has(hash)) return [text("Media omitted: provider rejected a previous request with this file.")]
+  try {
+    if (state.api) {
+      if (mime !== "video/mp4") bytes = await mp4(bytes, audio, state.limit)
+      const marker = `[media:${randomUUID()}]`
+      state.videos.set(marker, { hash, url: `data:video/mp4;base64,${bytes.toString("base64")}` })
+      if (part.type !== "file") return [text(marker)]
+      // Neither protocol accepts video inside a function result.
+      state.extra.push(text(`Media from read call ${callID}:`), text(marker))
+      return [text("Read media follows as user input.")]
+    }
+    const samples = await sample(bytes, state.audio, state.limit)
+    const parts = samples.map(({ mediaType, data, text: note }) => {
+      if (note) return text(note)
+      if (part.type === "file") return { type: "file", mime: mediaType, uri: `data:${mediaType};base64,${data}` }
+      const source = { type: "base64", mediaType, data }
+      return { type: "media", media: new part.media.constructor({ source }) }
+    })
+    state.files.add(hash)
+    return [text("Video sample: up to eight frames, one per second from the start."), ...parts]
+  } catch {
+    return [text("Media conversion failed. Check ffmpeg installation, file format and size limit.")]
+  }
+}
+
+const readResult = p => p.type === "tool-result" && p.name === "read" && p.result.type === "content"
+const candidate = p => /^(video|audio)\//i.test(p.media?.mediaType ?? p.mime)
+async function rewrite(event, state) {
+  const messages = []
+  function flush() {
+    if (state.extra.length) messages.push({ role: "user", content: state.extra.splice(0) })
+  }
+  for (const message of event.messages) {
+    if (message.role !== "tool") flush()
+    const content = []
+    for (const part of message.content) {
+      if (message.role === "user" && part.type === "media") {
+        content.push(...await transform(part, state))
+      } else if (readResult(part)) {
+        const value = []
+        for (const item of part.result.value) {
+          if (item.type === "file") value.push(...await transform(item, state, part.id))
+          else value.push(item)
+        }
+        content.push({ ...part, result: { ...part.result, value } })
+      } else content.push(part)
+    }
+    messages.push({ ...message, content })
+  }
+  flush()
+  event.messages = messages
+}
+
+async function restore(request, state) {
+  const chat = state.api === "chat"
+  const path = new URL(request.url).pathname.replace(/\/$/, "")
+  if (!path.endsWith(chat ? "/chat/completions" : "/responses")) return request
+  const encoding = request.headers.get("content-encoding")?.toLowerCase()
+  const codec = encoding === "gzip" ? [zlib.gunzip, zlib.gzip] :
+    encoding === "zstd" ? [zlib.zstdDecompress, zlib.zstdCompress] : undefined
+  if (!codec && encoding && !["none", "identity"].includes(encoding)) return request
+  const raw = Buffer.from(await request.clone().arrayBuffer())
+  const body = JSON.parse(codec ? await promisify(codec[0])(raw) : raw)
+  let changed = false
+  for (const message of (chat ? body.messages : body.input) ?? []) {
+    if (message.role !== "user") continue
+    // Chat concatenates adjacent text parts, including our placeholder.
+    const flattened = chat && typeof message.content === "string"
+    const parts = flattened ? message.content.split(/(\[media:[a-f0-9-]{36}\])/g).filter(Boolean).map(text) : message.content
+    if (!Array.isArray(parts)) continue
+    let replaced = false
+    const content = parts.map(part => {
+      if (part.type !== (chat ? "text" : "input_text")) return part
+      const video = state.videos.get(part.text)
+      if (!video) return part
+      changed = true
+      replaced = true
+      state.files.add(video.hash)
+      return chat ? { type: "video_url", video_url: { url: video.url } } : { type: "input_video", video_url: video.url }
+    })
+    if (replaced) message.content = content
+  }
+  if (!changed) return request
+  const json = JSON.stringify(body)
+  const headers = new Headers(request.headers)
+  headers.delete("content-length")
+  return new Request(request, { headers, body: codec ? await promisify(codec[1])(json) : json })
+}
+
+export default {
+  id: "opencode-media-input",
+  async setup(ctx) {
+    const options = ctx.options ?? {}
+    const limit = options.maxBytes ?? 32 * 1024 * 1024
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("maxBytes must be a positive integer")
+    const pending = new Map()
+    const rejected = new Map()
+    const sent = new WeakMap()
+    function discard(id) {
+      const state = pending.get(id)
+      if (!state) return
+      clearTimeout(state.timer)
+      state.videos.clear()
+      pending.delete(id)
+    }
+    await ctx.session.hook("context", async event => {
+      const id = key(event)
+      discard(id)
+      if (!event.messages.some(m => m.content.some(p => candidate(p) ||
+        (readResult(p) && p.result.value.some(candidate))))) return
+      const model = (await ctx.model.list()).data.find(m =>
+        m.id === event.model.id && m.providerID === event.model.providerID)
+      const mode = model && route(model, options)
+      if (!mode) return
+      const state = { ...mode, limit, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
+      await rewrite(event, state)
+      if (!state.videos.size && !state.files.size) return
+      pending.set(id, state)
+      state.timer = setTimeout(() => discard(id), 120000).unref()
+    })
+    await ctx.session.hook("http.request", async event => {
+      if (event.kind !== "primary") return
+      const state = pending.get(key(event))
+      if (!state) return
+      if (state.videos.size) event.request = await restore(event.request, state)
+      if (state.files.size) sent.set(event.request, state)
+    })
+    await ctx.session.hook("http.response", event => {
+      const state = sent.get(event.request)
+      if (!state) return
+      const id = key(event)
+      if ([400, 413, 415, 422].includes(event.response.status)) {
+        for (const hash of state.files) state.rejected.add(hash)
+        rejected.set(id, state.rejected)
+      }
+      if (pending.get(id) === state && event.response.status < 500 && event.response.status !== 429) {
+        discard(id)
+      }
+    })
+  },
+}
