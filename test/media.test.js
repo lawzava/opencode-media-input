@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
 import test from "node:test"
 import * as zlib from "node:zlib"
 import plugin from "../server.js"
@@ -92,6 +95,24 @@ test("a missing ffmpeg yields a safe note", async () => {
   try {
     process.env.PATH = "/nonexistent"
     assert.match((await context(file()))[0].text, /ffmpeg/)
+  } finally {
+    process.env.PATH = path
+  }
+})
+
+test("a hung ffmpeg is terminated after 30 seconds and reports missing coverage", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "media-timeout-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, "ffmpeg"), "#!/usr/bin/env node\nsetTimeout(() => {}, 60000)\n", { mode: 0o700 })
+  const path = process.env.PATH
+  const { context } = await setup("gpt", ["image"])
+  try {
+    process.env.PATH = dir + delimiter + path
+    const start = performance.now()
+    const [note] = await context(file())
+    const elapsed = performance.now() - start
+    assert.ok(elapsed >= 29000 && elapsed < 45000, `unexpected timeout: ${elapsed} ms`)
+    assert.match(note.text, /no coverage.*time limit/i)
   } finally {
     process.env.PATH = path
   }
@@ -198,6 +219,56 @@ test("video capability required; fallback stays in context, including read files
   assert.ok(files.length && files.every(p => p.mime === "image/jpeg"))
 })
 
+const pixel = part => execFileSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "scale=1:1",
+  "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], { input: Buffer.from(part.media.source.data, "base64") })
+
+test("a resolution change does not reset sampling before the final blue frame", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "media-resolution-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  for (const [name, size, duration] of [["first", "64x64", 5], ["second", "96x80", 37]]) {
+    execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=red:s=${size}:r=25:d=${duration}`,
+      "-vf", "drawbox=color=blue:t=fill:enable=eq(n\\,924)", "-c:v", "libvpx-vp9", `${name}.webm`], { cwd })
+  }
+  await writeFile(join(cwd, "list.txt"), "file first.webm\nfile second.webm\n")
+  const video = execFileSync("ffmpeg", ["-v", "error", "-f", "concat", "-i", "list.txt",
+    "-c", "copy", "-f", "webm", "pipe:1"], { cwd })
+  const { context } = await setup("gpt", ["image"], { maxFrames: 2 })
+  const [note, ...frames] = await context(file("video/webm", video.toString("base64")))
+  assert.match(note.text, /42s.*0s, 41\.96s/)
+  assert.equal(frames.length, 2)
+  assert.ok(pixel(frames[0])[0] > 220)
+  assert.ok(pixel(frames[1])[2] > 220)
+})
+
+test("whole-video sampling follows VFR timestamps and includes the actual last frame", async () => {
+  // Non-seekable WebM with no duration header. One frame/s then four; only the last is blue.
+  const video = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64:r=4:d=42",
+    "-vf", "drawbox=color=blue:t=fill:enable=eq(n\\,167),select=gte(t\\,20)+not(mod(n\\,4))",
+    "-fps_mode", "vfr", "-c:v", "libvpx-vp9", "-f", "webm", "pipe:1"])
+  for (const [options, count] of [[{}, 16], [{ maxFrames: 4 }, 4], [{ maxFrames: 2 }, 2]]) {
+    const { context } = await setup("gpt", ["image"], options)
+    const [note, ...frames] = await context(file("video/webm", video.toString("base64")))
+    assert.equal(frames.length, count)
+    assert.ok(pixel(frames[0])[0] > 220)
+    assert.ok(pixel(frames.at(-1))[2] > 220)
+    const times = [...note.text.matchAll(/(\d+(?:\.\d+)?)s/g)].map(match => Number(match[1]))
+    assert.equal(times.shift(), 42)
+    assert.equal(times.length, count)
+    assert.equal(times[0], 0)
+    assert.equal(times.at(-1), 41.75)
+    for (let i = 1; i < count - 1; i++) {
+      assert.ok(times[i] > times[i - 1])
+      assert.ok(Math.abs(times[i] - i * 42 / (count - 1)) < 1)
+    }
+  }
+  const limited = await setup("gpt", ["image"], { maxBytes: video.length })
+  assert.match((await limited.context(file("video/webm", video.toString("base64"))))[0].text, /coverage.*limit/i)
+})
+
+test("maxFrames must be an integer from 2 through 16", async () => {
+  for (const maxFrames of [1, 17, 3.5]) await assert.rejects(setup("gpt", ["image"], { maxFrames }), /maxFrames/)
+})
+
 test("MiMo wraps audio as an MP4 with sound; failed conversion yields a note", async () => {
   const { context, hooks, scope } = await setup("mimo-v2", ["video", "audio"])
   const content = await context(file("audio/mp4"))
@@ -206,9 +277,14 @@ test("MiMo wraps audio as an MP4 with sound; failed conversion yields a note", a
   }) }
   await hooks["http.request"](event)
   const url = (await event.request.json()).messages[0].content[0].video_url.url
-  const streams = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "pipe:0"],
-    { input: Buffer.from(url.split(",")[1], "base64") }).toString()
-  assert.match(streams, /audio/)
-  assert.match(streams, /video/)
+  const probe = input => JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_entries",
+    "stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels", "-of", "json", "pipe:0"], { input })).streams
+  const wrapped = probe(Buffer.from(url.split(",")[1], "base64"))
+  const video = wrapped.find(s => s.codec_type === "video")
+  assert.deepEqual([video.width, video.height, video.r_frame_rate], [320, 240, "25/1"])
+  for (const streams of [wrapped, probe(await mp4(Buffer.from(clip, "base64"), false, 1024 * 1024))]) {
+    const audio = streams.find(s => s.codec_type === "audio")
+    assert.deepEqual([audio.codec_name, audio.sample_rate, audio.channels], ["aac", "44100", 2])
+  }
   assert.match((await context(file("audio/wav", "AAAA")))[0].text, /ffmpeg/)
 })

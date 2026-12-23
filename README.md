@@ -28,14 +28,20 @@ opencode run --standalone -f clip.mp4 'Describe what you see and hear.'
 | Model and route | Input to the model | Verification on OpenCode 2.6.6 |
 | --- | --- | --- |
 | MiMo, Chat Completions, video enabled | MP4 data URL in `video_url` | Local streaming server only |
-| MiMo, Chat with video and audio enabled | Audio wrapped in a small black video with an AAC soundtrack | Local only. **Unverified on MiMo** |
+| MiMo, Chat with video and audio enabled | Black 320×240 MP4 at 25 fps with 44.1 kHz stereo AAC | Local only. **Unverified on MiMo** |
 | Muse, Responses, video enabled | MP4 data URL in `input_video`. OpenCode sends native `input_audio` unchanged | Local streaming server only |
-| Image input without video, including OpenAI | Up to eight JPEG frames, one per second from the start. On supported Responses models, also a mono 16 kHz WAV soundtrack | Local and live `openai/gpt-6.3-astra#low` via ChatGPT. Both attachment and `read` identified the colour order and spoken word |
+| Image input without video, including OpenAI | Up to 16 JPEGs across the whole video, with duration and frame timestamps. On supported Responses models, also a mono 16 kHz WAV soundtrack | Local and live `openai/gpt-6.3-astra#low` via ChatGPT. Astra identified a colour visible only in the final second of a 42-second attachment, the last frame at 41.96 s and the spoken word |
 | Gemini and Claude | No changes | Routing tests only |
 
 The local server checks request structure, not whether a provider accepts or
-understands it. The fallback changes only the model context. It can miss fast
-motion and later scenes. Audio extraction covers the full clip if it fits.
+understands it. When encoding MP4, the plugin uses 44.1 kHz stereo for AAC.
+It forwards existing MP4 video unchanged.
+
+The fallback changes only the model context. It samples the first and last
+frames and spaces the rest by elapsed time. Brief events between samples can
+be missed. If the aspect ratio changes mid-clip, later frames can stretch
+to fit the first frame's shape. Rotated clips that also change resolution
+may fail to sample. Audio extraction covers the full clip if it fits.
 
 ## Options
 
@@ -47,6 +53,7 @@ Replace the string entry with an object to override defaults:
     "package": "./opencode-media-input",
     "options": {
       "maxBytes": 33554432,
+      "maxFrames": 16,
       "routes": {
         "local/video-model": "chat",
         "local/another-model": "responses",
@@ -56,6 +63,10 @@ Replace the string entry with an object to override defaults:
   }]
 }
 ```
+
+`maxFrames` caps JPEGs per video (integer from 2 to 16, default 16). Short
+clips use about one frame per second. Sparse or variable-rate footage can
+yield fewer frames.
 
 `routes` uses exact `providerID/modelID` keys. Set `chat` or `responses` for
 compatible video models, or `off` to skip a model. Overrides do not add input
@@ -72,9 +83,12 @@ failed conversions and oversized files produce text notes.
   URLs. It pipes bytes directly to ffmpeg and does not log request data.
   FFmpeg caches input in a temporary file (normally unlinked immediately
   under `/tmp` on Linux), so media can reach disk.
-- Each model step can repeat conversions for files in the history. Long clips
-  and repeated failures can slow down later turns. Each ffmpeg invocation
-  has a 30-second timeout.
+- Two ffmpeg passes measure and sample the video, even when the input has
+  no duration header. Audio extraction takes another pass. Each invocation
+  has a 30-second timeout. If a size or time limit prevents sampling, the
+  model gets a note instead of partial frames, and the plugin skips audio.
+  If only audio extraction fails, the model still gets the frames and a note.
+  Each model step can repeat this work for files in the history.
 - For native video, temporary random markers refer to in-memory data. The
   plugin restores them in primary HTTP requests (plain, gzip or zstd), not
   WebSocket messages. A file from `read` travels as subsequent user input.

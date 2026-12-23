@@ -48,7 +48,7 @@ async function transform(part, state, callID) {
   try {
     bytes = inline(part, state.limit)
   } catch (error) {
-    return [text(error instanceof RangeError ? "Media exceeds the file size limit." : "Media requires valid inline data.")]
+    return [text(error instanceof RangeError ? "Media omitted: file exceeds the size limit. No coverage." : "Media requires valid inline data.")]
   }
   const hash = createHash("sha256").update(bytes).digest("hex")
   if (state.rejected.has(hash)) return [text("Media omitted: provider rejected a previous request with this file.")]
@@ -62,7 +62,7 @@ async function transform(part, state, callID) {
       state.extra.push(text(`Media from read call ${callID}:`), text(marker))
       return [text("Read media follows as user input.")]
     }
-    const samples = await sample(bytes, state.audio, state.limit)
+    const samples = await sample(bytes, state.audio, state.limit, state.maxFrames)
     const parts = samples.map(({ mediaType, data, text: note }) => {
       if (note) return text(note)
       if (part.type === "file") return { type: "file", mime: mediaType, uri: `data:${mediaType};base64,${data}` }
@@ -70,9 +70,9 @@ async function transform(part, state, callID) {
       return { type: "media", media: new part.media.constructor({ source }) }
     })
     state.files.add(hash)
-    return [text("Video sample: up to eight frames, one per second from the start."), ...parts]
+    return parts
   } catch {
-    return [text("Media conversion failed. Check ffmpeg installation, file format and size limit.")]
+    return [text("Media conversion failed: no coverage. Check ffmpeg installation, file format and size or time limits.")]
   }
 }
 
@@ -145,6 +145,8 @@ export default {
   async setup(ctx) {
     const options = ctx.options ?? {}
     const limit = options.maxBytes ?? 32 * 1024 * 1024
+    const maxFrames = options.maxFrames ?? 16
+    if (!Number.isInteger(maxFrames) || maxFrames < 2 || maxFrames > 16) throw new Error("maxFrames must be an integer from 2 to 16")
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("maxBytes must be a positive integer")
     const pending = new Map()
     const rejected = new Map()
@@ -165,7 +167,7 @@ export default {
         m.id === event.model.id && m.providerID === event.model.providerID)
       const mode = model && route(model, options)
       if (!mode) return
-      const state = { ...mode, limit, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
+      const state = { ...mode, limit, maxFrames, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
       await rewrite(event, state)
       if (!state.videos.size && !state.files.size) return
       pending.set(id, state)
