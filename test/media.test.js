@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import test from "node:test"
@@ -54,10 +54,14 @@ async function chatVideo(input, mime = "video/mp4") {
   return Buffer.from(url.split(",")[1], "base64")
 }
 
-for (const format of ["mp4", "matroska"]) test(`Chat pads short ${format} audio`, async () => {
-  const input = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=6",
-    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=4.5", "-c:v", "libx264", "-c:a", "aac",
+function movie(format, duration) {
+  return execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=6",
+    "-f", "lavfi", "-i", `anullsrc=r=48000:cl=mono:d=${duration}`, "-c:v", "libx264", "-c:a", "aac",
     ...(format === "mp4" ? ["-movflags", "frag_keyframe+empty_moov"] : []), "-f", format, "pipe:1"])
+}
+
+for (const format of ["mp4", "matroska"]) test(`Chat pads short ${format} audio`, async () => {
+  const input = movie(format, 4.5)
   const output = await chatVideo(input, `video/${format}`)
   // Fragmented MP4 stream durations can include time with no audio packets.
   const { streams: [video, audio], packets } = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_entries",
@@ -71,12 +75,52 @@ for (const format of ["mp4", "matroska"]) test(`Chat pads short ${format} audio`
   if (format === "mp4") assert.deepEqual(videoPackets(output), videoPackets(input))
 })
 
+for (const format of ["mp4", "matroska"]) test(`Chat preserves longer ${format} audio`, async () => {
+  const input = movie(format, 9)
+  const output = await chatVideo(input, `video/${format}`)
+  const packets = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-select_streams", "a",
+    "-show_entries", "packet=pts_time", "-of", "json", "pipe:0"], { input: output })).packets
+  assert.ok(Math.abs(Number(packets.at(-1).pts_time) - 9) < 0.25)
+  if (format === "mp4") assert.ok(output.equals(input))
+})
+
+test("Chat preserves full-length audio and truncated faststart MP4", async t => {
+  const full = movie("mp4", 6)
+  assert.ok((await chatVideo(full)).equals(full))
+  const dir = await mkdtemp(join(tmpdir(), "media-truncated-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, "fast.mp4")
+  execFileSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-c", "copy", "-movflags", "faststart", path],
+    { input: movie("mp4", 3) })
+  const truncated = (await readFile(path)).subarray(0, -2000)
+  assert.ok((await chatVideo(truncated)).equals(truncated))
+})
+
+test("Chat reuses padded and original results across model steps", async t => {
+  const { context } = await setup("mimo-v2", ["video"])
+  const inputs = [4.5, 6].map(d => movie("mp4", d))
+  const step = () => context(...inputs.map(input => file("video/mp4", input.toString("base64"))))
+  await step()
+  const dir = await mkdtemp(join(tmpdir(), "media-cache-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, "ffmpeg"), '#!/bin/sh\necho called > "$0.called"\nexit 1\n', { mode: 0o700 })
+  const path = process.env.PATH
+  try {
+    process.env.PATH = dir
+    await step()
+    await assert.rejects(readFile(join(dir, "ffmpeg.called")), { code: "ENOENT" })
+  } finally {
+    process.env.PATH = path
+  }
+})
+
 test("Chat preserves silent MP4 and falls back to original bytes on remux failure", async () => {
   const silent = execFileSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-an", "-c:v", "copy",
     "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"], { input: Buffer.from(clip, "base64") })
   for (const input of [silent, Buffer.from("invalid mp4")]) assert.deepEqual(await chatVideo(input), input)
 })
 
+const short = movie("mp4", 4.5)
 for (const [encoding, encode, decode] of [
   ["none", Buffer.from, Buffer.from],
   ["gzip", zlib.gzipSync, zlib.gunzipSync],
@@ -88,7 +132,8 @@ for (const [encoding, encode, decode] of [
   ]) test(`${id} ${encoding} restores only generated user parts and remembers rejection`, async () => {
     const { hooks, context, scope } = await setup(id, ["video", "image"])
     const fake = text("[media:../../private]")
-    const content = await context(fake, file())
+    const attachment = () => file("video/mp4", short.toString("base64"))
+    const content = await context(fake, attachment())
     assert.equal(content[1].type, "text")
     const body = encode(Buffer.from(JSON.stringify({
       [key]: [{ role: "user", content: content.map(p => ({ ...p, type: key === "input" ? "input_text" : "text" })) }],
@@ -105,12 +150,12 @@ for (const [encoding, encode, decode] of [
       assert.deepEqual(parts[1], { type: "video_url", video_url: { url } })
       assert.match(url, /^data:video\/mp4;base64,/)
       const output = Buffer.from(url.split(",")[1], "base64")
-      assert.notEqual(output.toString("base64"), clip)
-      assert.deepEqual(videoPackets(output), videoPackets(Buffer.from(clip, "base64")))
-    } else assert.deepEqual(parts[1], { type: "input_video", video_url: `data:video/mp4;base64,${clip}` })
+      assert.ok(!output.equals(short))
+      assert.deepEqual(videoPackets(output), videoPackets(short))
+    } else assert.deepEqual(parts[1], { type: "input_video", video_url: `data:video/mp4;base64,${short.toString("base64")}` })
     assert.equal(event.request.headers.has("content-length"), false)
     await hooks["http.response"]({ ...event, response: new Response(null, { status: 400 }) })
-    assert.match((await context(file()))[0].text, /rejected/)
+    assert.match((await context(attachment()))[0].text, /rejected/)
   })
 }
 

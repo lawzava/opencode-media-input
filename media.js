@@ -29,11 +29,29 @@ function convert(bytes, args, limit, timestamps) {
 }
 
 const output = ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4"]
-const pad = ["-af", "apad", "-shortest"]
+
+// Container durations can include time without packets. Measure presentation
+// ends in each stream's time base without decoding (including reordered frames).
+async function padding(bytes, limit) {
+  const packets = (await convert(bytes, ["-xerror", "-map", "0:V:0", "-map", "0:a:0?",
+    "-c", "copy", "-f", "framecrc"], limit)).toString()
+  const ticks = []
+  const ends = [0, 0]
+  for (const [, stream, num, den] of packets.matchAll(/^#tb ([01]): (\d+)\/(\d+)/gm)) {
+    ticks[stream] = Number(num) / Number(den)
+  }
+  // framecrc columns: stream, DTS, PTS, duration, size, checksum.
+  for (const [, stream, pts, duration] of packets.matchAll(/^([01]), *-?\d+, *(-?\d+), *(\d+),/gm)) {
+    ends[stream] = Math.max(ends[stream], (Number(pts) + Number(duration)) * ticks[stream])
+  }
+  const [video, audio] = ends
+  return audio > 0 && video - audio > 0.25 ? ["-af", `apad=whole_dur=${video.toFixed(6)}`] : []
+}
 
 export async function padMp4(bytes, limit) {
-  // Require audio so silent MP4s take the same passthrough path as failed remuxes.
-  return convert(bytes, ["-map", "0:V:0", "-map", "0:a:0", "-c:v", "copy", ...pad, ...output], limit)
+  const pad = await padding(bytes, limit).catch(() => [])
+  if (!pad.length) return bytes
+  return convert(bytes, ["-xerror", "-map", "0:V:0", "-map", "0:a:0", "-c:v", "copy", ...pad, ...output], limit)
     .catch(() => bytes)
 }
 
@@ -41,8 +59,9 @@ export async function mp4(bytes, audio, limit, padAudio = false) {
   const args = audio
     ? ["-filter_complex", "color=black:s=320x240:r=25[v]", "-map", "[v]", "-map", "0:a:0", "-shortest"]
     : ["-map", "0:V:0", "-map", "0:a:0?", "-vf", "scale=clip(trunc(iw/2)*2\\,2\\,1280):-2"]
+  const pad = !audio && padAudio ? await padding(bytes, limit).catch(() => []) : []
   return convert(bytes, [...args, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-    ...(!audio && padAudio ? pad : []), ...output], limit)
+    ...(pad.length ? ["-xerror", ...pad] : []), ...output], limit)
 }
 
 // Only print timestamps for the first frame during measurement, then for selected

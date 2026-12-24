@@ -40,6 +40,22 @@ function inline(part, limit) {
   return bytes
 }
 
+async function chatMedia(bytes, hash, mime, audio, { cache, limit }) {
+  const key = `${audio ? "audio" : mime === "video/mp4" ? "mp4" : "video"}:${hash}`
+  if (cache.has(key)) return cache.get(key) ?? bytes
+  const result = mime === "video/mp4" ? await padMp4(bytes, limit) : await mp4(bytes, audio, limit, true)
+  // Remember passthrough without retaining the source. Bound both entries and bytes.
+  cache.set(key, result === bytes ? null : result)
+  let size = 0
+  for (const value of cache.values()) size += value?.length ?? 0
+  for (const [oldest, value] of cache) {
+    if (cache.size <= 8 && size <= limit) break
+    size -= value?.length ?? 0
+    cache.delete(oldest)
+  }
+  return result
+}
+
 async function transform(part, state, callID) {
   const mime = (part.media?.mediaType ?? part.mime ?? "").split(";")[0].toLowerCase()
   const audio = mime.startsWith("audio/")
@@ -54,9 +70,8 @@ async function transform(part, state, callID) {
   if (state.rejected.has(hash)) return [text("Media omitted: provider rejected a previous request with this file.")]
   try {
     if (state.api) {
-      const chat = state.api === "chat"
-      if (mime !== "video/mp4") bytes = await mp4(bytes, audio, state.limit, chat)
-      else if (chat) bytes = await padMp4(bytes, state.limit)
+      if (state.api === "chat") bytes = await chatMedia(bytes, hash, mime, audio, state)
+      else if (mime !== "video/mp4") bytes = await mp4(bytes, audio, state.limit)
       const marker = `[media:${randomUUID()}]`
       state.videos.set(marker, { hash, url: `data:video/mp4;base64,${bytes.toString("base64")}` })
       if (part.type !== "file") return [text(marker)]
@@ -151,6 +166,7 @@ export default {
     if (!Number.isInteger(maxFrames) || maxFrames < 2 || maxFrames > 16) throw new Error("maxFrames must be an integer from 2 to 16")
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("maxBytes must be a positive integer")
     const pending = new Map()
+    const cache = new Map()
     const rejected = new Map()
     const sent = new WeakMap()
     function discard(id) {
@@ -169,7 +185,7 @@ export default {
         m.id === event.model.id && m.providerID === event.model.providerID)
       const mode = model && route(model, options)
       if (!mode) return
-      const state = { ...mode, limit, maxFrames, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
+      const state = { ...mode, limit, maxFrames, cache, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
       await rewrite(event, state)
       if (!state.videos.size && !state.files.size) return
       pending.set(id, state)

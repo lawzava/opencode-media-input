@@ -81,10 +81,17 @@ Chat MP4 fallback below.
 
 - MiMo-V2.6-Pro rejected a 6 s MP4 with 4.5 s of audio (HTTP 400) but accepted
   a fully re-encoded copy with 6.07 s of audio. The exact cause is unconfirmed.
-  For MP4 attachments and `read`, Chat copies the video stream and re-encodes
-  only the audio. If there is no audio, ffmpeg is unavailable, or the remux
-  fails or exceeds the time or output size limit, Chat sends the original MP4.
-  MiMo may reject it.
+  For MP4 attachments and `read`, Chat measures packet end times. If audio
+  ends more than 0.25 s before video, Chat copies the video stream and pads
+  the audio with silence. Otherwise it sends the original MP4, including
+  files with no audio or longer audio. Missing ffmpeg, measurement errors,
+  failed remuxes and time or output size limits also cause passthrough.
+  MiMo may reject the original. Padding keeps only the first video and audio
+  tracks and can change timing in MP4s trimmed with edit lists.
+- Chat caches up to eight conversion or passthrough decisions by file hash
+  and input type across sessions. Converted media stays in memory up to
+  `maxBytes` total until eviction or server restart. The cache does not
+  retain original bytes for passthrough.
 
 - Only send media you intend to share with the selected provider. The plugin
   makes no separate network calls. It uses inline data, not paths or remote
@@ -96,7 +103,7 @@ Chat MP4 fallback below.
   has a 30-second timeout. If a size or time limit prevents sampling, the
   model gets a note instead of partial frames, and the plugin skips audio.
   If only audio extraction fails, the model still gets the frames and a note.
-  Each model step can repeat this work for files in the history.
+  Each model step can repeat sampling for files in the history.
 - For native video, temporary random markers refer to in-memory data. The
   plugin restores them in primary HTTP requests (plain, gzip or zstd), not
   WebSocket messages. A file from `read` travels as subsequent user input.
