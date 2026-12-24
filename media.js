@@ -28,12 +28,21 @@ function convert(bytes, args, limit, timestamps) {
   })
 }
 
-export async function mp4(bytes, audio, limit) {
+const output = ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4"]
+const pad = ["-af", "apad", "-shortest"]
+
+export async function padMp4(bytes, limit) {
+  // Require audio so silent MP4s take the same passthrough path as failed remuxes.
+  return convert(bytes, ["-map", "0:V:0", "-map", "0:a:0", "-c:v", "copy", ...pad, ...output], limit)
+    .catch(() => bytes)
+}
+
+export async function mp4(bytes, audio, limit, padAudio = false) {
   const args = audio
     ? ["-filter_complex", "color=black:s=320x240:r=25[v]", "-map", "[v]", "-map", "0:a:0", "-shortest"]
     : ["-map", "0:V:0", "-map", "0:a:0?", "-vf", "scale=clip(trunc(iw/2)*2\\,2\\,1280):-2"]
   return convert(bytes, [...args, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4"], limit)
+    ...(!audio && padAudio ? pad : []), ...output], limit)
 }
 
 // Only print timestamps for the first frame during measurement, then for selected

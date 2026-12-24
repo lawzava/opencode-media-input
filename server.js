@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import * as zlib from "node:zlib"
 import { promisify } from "node:util"
-import { mp4, sample } from "./media.js"
+import { mp4, padMp4, sample } from "./media.js"
 
 const text = text => ({ type: "text", text })
 const key = e => JSON.stringify([e.sessionID, e.model.providerID, e.model.id, e.model.variant])
@@ -54,7 +54,9 @@ async function transform(part, state, callID) {
   if (state.rejected.has(hash)) return [text("Media omitted: provider rejected a previous request with this file.")]
   try {
     if (state.api) {
-      if (mime !== "video/mp4") bytes = await mp4(bytes, audio, state.limit)
+      const chat = state.api === "chat"
+      if (mime !== "video/mp4") bytes = await mp4(bytes, audio, state.limit, chat)
+      else if (chat) bytes = await padMp4(bytes, state.limit)
       const marker = `[media:${randomUUID()}]`
       state.videos.set(marker, { hash, url: `data:video/mp4;base64,${bytes.toString("base64")}` })
       if (part.type !== "file") return [text(marker)]

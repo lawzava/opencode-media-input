@@ -16,8 +16,8 @@ Use a local checkout. Add its directory (not `server.js`) to `plugins` in
 ```
 
 No npm install is needed. Put `ffmpeg` with H.264 and AAC support on `PATH`
-for frame sampling, audio wrapping and conversion of non-MP4 videos.
-Native MP4 forwarding does not require ffmpeg.
+for Chat audio padding, frame sampling, audio wrapping and conversion of
+non-MP4 videos. Responses forwards MP4 files without ffmpeg.
 
 ```sh
 opencode run --standalone -f clip.mp4 'Describe what you see and hear.'
@@ -27,15 +27,15 @@ opencode run --standalone -f clip.mp4 'Describe what you see and hear.'
 
 | Model and route | Input to the model | Verification on OpenCode 2.6.6 |
 | --- | --- | --- |
-| MiMo, Chat Completions, video enabled | MP4 data URL in `video_url` | Local streaming server only |
-| MiMo, Chat with video and audio enabled | Black 320×240 MP4 at 25 fps with 44.1 kHz stereo AAC | Local only. **Unverified on MiMo** |
-| Muse, Responses, video enabled | MP4 data URL in `input_video`. OpenCode sends native `input_audio` unchanged | Local streaming server only |
+| MiMo, Chat Completions, video enabled | MP4 data URL in `video_url`. Copies MP4 video and pads short audio with silence | Local tests pass. Live stream-copy verification pending |
+| MiMo, Chat with video and audio enabled | Audio wrapped in a black 320×240 MP4 at 25 fps with 44.1 kHz stereo AAC | Live on MiMo-V2.6-Pro: identified the spoken word in a WAV attachment |
+| Muse, Responses, video enabled | Unchanged MP4 data URL in `input_video`. OpenCode sends native `input_audio` unchanged | Live on Muse Ember 1.1: identified colours and speech in attached and `read` videos |
 | Image input without video, including OpenAI | Up to 16 JPEGs across the whole video, with duration and frame timestamps. On supported Responses models, also a mono 16 kHz WAV soundtrack | Local and live `openai/gpt-6.3-astra#low` via ChatGPT. Astra identified a colour visible only in the final second of a 42-second attachment, the last frame at 41.96 s and the spoken word |
 | Gemini and Claude | No changes | Routing tests only |
 
 The local server checks request structure, not whether a provider accepts or
 understands it. When encoding MP4, the plugin uses 44.1 kHz stereo for AAC.
-It forwards existing MP4 video unchanged.
+Chat also pads short soundtracks when converting non-MP4 videos.
 
 The fallback changes only the model context. It samples the first and last
 frames and spaces the rest by elapsed time. Brief events between samples can
@@ -74,9 +74,17 @@ capabilities. The default 32 MiB decoded file limit leaves room for base64
 under a 50 MB limit. It applies to files the plugin processes, not the total
 request or native OpenCode inputs. Markers bypass OpenCode's media history
 budget. Large histories can still exceed provider limits. Missing ffmpeg,
-failed conversions and oversized files produce text notes.
+failed conversions and oversized files produce text notes, except for the
+Chat MP4 fallback below.
 
 ## Limits and privacy
+
+- MiMo-V2.6-Pro rejected a 6 s MP4 with 4.5 s of audio (HTTP 400) but accepted
+  a fully re-encoded copy with 6.07 s of audio. The exact cause is unconfirmed.
+  For MP4 attachments and `read`, Chat copies the video stream and re-encodes
+  only the audio. If there is no audio, ffmpeg is unavailable, or the remux
+  fails or exceeds the time or output size limit, Chat sends the original MP4.
+  MiMo may reject it.
 
 - Only send media you intend to share with the selected provider. The plugin
   makes no separate network calls. It uses inline data, not paths or remote
