@@ -25,13 +25,13 @@ const file = (mediaType = "video/mp4", data = clip) => ({
 })
 const text = (text) => ({ type: "text", text })
 
-async function setup(id, input, options = {}, pkg) {
+async function setup(id, input, options = {}, pkg, providerID = "test") {
   const hooks = {}
   await plugin.setup({
-    options, model: { list: async () => ({ data: [{ id, providerID: "test", package: pkg, capabilities: { input } }] }) },
+    options, model: { list: async () => ({ data: [{ id, providerID, package: pkg, capabilities: { input } }] }) },
     session: { hook: (key, fn) => { hooks[key] = fn } },
   })
-  const scope = { model: { id, providerID: "test" }, sessionID: "s", kind: "primary" }
+  const scope = { model: { id, providerID }, sessionID: "s", kind: "primary" }
   async function context(...content) {
     const event = { ...scope, messages: [{ role: "user", content }] }
     await hooks.context(event)
@@ -221,6 +221,80 @@ test("protected models override explicit routes; native audio and unrelated vide
     const input = id.startsWith("muse") ? file("audio/wav") : file()
     assert.ok((await context(input))[0] === input)
   }
+})
+
+test("Claude reuses identical attachment and read frames without running ffmpeg again", async t => {
+  const { hooks, scope } = await setup("sonnet", ["image"], {}, undefined, "claude-agent")
+  async function step(plugin = hooks) {
+    const tool = { type: "tool-result", name: "read", result: { type: "content", value: [
+      { type: "file", uri: `data:video/mp4;base64,${clip}`, mime: "video/mp4" },
+    ] } }
+    const event = { ...scope, messages: [{ role: "user", content: [file()] }, { role: "tool", content: [tool] }] }
+    await plugin.context(event)
+    return event.messages
+  }
+  const first = await step()
+  const parts = first[0].content
+  const files = first[1].content[0].result.value
+  assert.match(parts[0].text, /^Video duration: .*Frames in order:/)
+  assert.match(parts[0].text, /soundtrack is not available to this model/i)
+  assert.deepEqual(files[0], parts[0])
+  assert.ok(parts.length > 1)
+  assert.equal(files.length, parts.length)
+  for (const [i, part] of parts.entries()) {
+    if (!i) continue
+    assert.equal(part.media.mediaType, "image/jpeg")
+    assert.match(part.media.source.data, /^\/9j\//)
+    assert.equal(files[i].mime, "image/jpeg")
+    assert.equal(files[i].uri, `data:image/jpeg;base64,${part.media.source.data}`)
+  }
+  const dir = await mkdtemp(join(tmpdir(), "frame-cache-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, "ffmpeg"), '#!/bin/sh\necho called > "$0.called"\nexit 1\n', { mode: 0o700 })
+  const path = process.env.PATH
+  try {
+    process.env.PATH = dir
+    assert.deepEqual(await step(), first)
+    await assert.rejects(readFile(join(dir, "ffmpeg.called")), { code: "ENOENT" })
+  } finally {
+    process.env.PATH = path
+  }
+  const restart = await setup("sonnet", ["image"], {}, undefined, "claude-agent")
+  assert.deepEqual(await step(restart.hooks), first)
+})
+
+test("native overrides never route Claude to the wire or change Gemini", async () => {
+  for (const api of ["chat", "responses"]) {
+    for (const id of ["claude", "anthropic", "gemini"]) {
+      const { hooks, scope, context } = await setup(id, ["image", "video", "audio"], { routes: { [`test/${id}`]: api } })
+      const video = file()
+      const audio = file("audio/wav")
+      const parts = await context(audio, video)
+      assert.equal(parts[0], audio)
+      if (id === "gemini") assert.equal(parts[1], video)
+      else {
+        assert.match(parts[1].text, /soundtrack/i)
+        assert.equal(parts[2].media.mediaType, "image/jpeg")
+      }
+      const endpoint = api === "chat" ? "chat/completions" : "responses"
+      const request = new Request(`http://localhost/${endpoint}`, { method: "POST", body: "not JSON" })
+      const event = { ...scope, request }
+      await hooks["http.request"](event)
+      assert.equal(event.request, request)
+    }
+  }
+})
+
+test("Claude retries failed sampling", async () => {
+  const { context } = await setup("claude", ["image"])
+  const path = process.env.PATH
+  try {
+    process.env.PATH = "/nonexistent"
+    assert.match((await context(file()))[0].text, /conversion failed/)
+  } finally {
+    process.env.PATH = path
+  }
+  assert.equal((await context(file()))[1].media.mediaType, "image/jpeg")
 })
 
 test("mismatched provider APIs do not replace video with a marker", async () => {

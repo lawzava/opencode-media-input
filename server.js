@@ -5,7 +5,7 @@ import { chatVideo, mp4, sample } from "./media.js"
 
 const text = text => ({ type: "text", text })
 const key = e => JSON.stringify([e.sessionID, e.model.providerID, e.model.id, e.model.variant])
-const protectedModel = /claude|gemini|anthropic|generate-content|google-vertex/i
+const protectedModel = /gemini|generate-content|google-vertex/i
 
 function route(model, options) {
   const { providerID, id, modelID, family, name, package: pkg = "" } = model
@@ -15,6 +15,7 @@ function route(model, options) {
   const api = options.routes?.[`${providerID}/${id}`] ??
     (/\bmimo\b/i.test(names) ? "chat" : /\bmuse\b/i.test(names) ? "responses" : undefined)
   if (api === "off") return
+  if (/claude|anthropic/i.test(names)) return supports("image") ? { claude: true, audio: false } : undefined
   const chat = /\/(?:chat|chat-completions|openai-compatible)$/.test(pkg)
   const responses = /\/(?:responses|openai|meta)$/.test(pkg)
   if (supports("video")) {
@@ -40,23 +41,40 @@ function inline(part, limit) {
   return bytes
 }
 
+function remember(cache, key, value, size, limit) {
+  if (size > limit) return
+  cache.set(key, { value, size })
+  let total = 0
+  for (const entry of cache.values()) total += entry.size
+  for (const [oldest, entry] of cache) {
+    if (cache.size <= 8 && total <= limit) break
+    total -= entry.size
+    cache.delete(oldest)
+  }
+}
+
 async function chatMedia(bytes, hash, mime, audio, { cache, limit }) {
   const key = `${audio ? "audio" : mime === "video/mp4" ? "mp4" : "video"}:${hash}`
-  if (cache.has(key)) return cache.get(key) ?? bytes
+  if (cache.has(key)) return cache.get(key).value ?? bytes
   const { result, fallback } = audio
     ? { result: await mp4(bytes, true, limit) }
     : await chatVideo(bytes, limit, mime === "video/mp4")
   if (fallback) return result
   // Remember passthrough without retaining the source. Bound both entries and bytes.
-  cache.set(key, result === bytes ? null : result)
-  let size = 0
-  for (const value of cache.values()) size += value?.length ?? 0
-  for (const [oldest, value] of cache) {
-    if (cache.size <= 8 && size <= limit) break
-    size -= value?.length ?? 0
-    cache.delete(oldest)
-  }
+  const value = result === bytes ? null : result
+  remember(cache, key, value, value?.length ?? 0, limit)
   return result
+}
+
+async function frames(bytes, hash, { claude, frameCache, audio, limit, maxFrames }) {
+  if (!claude) return sample(bytes, audio, limit, maxFrames)
+  // Claude fingerprints earlier tool results and attachments, including the image bytes.
+  if (frameCache.has(hash)) return frameCache.get(hash).value
+  const parts = await sample(bytes, false, limit, maxFrames)
+  parts[0].text += " The soundtrack is not available to this model."
+  const size = parts.reduce((sum, part) => sum + Buffer.byteLength(part.data ?? part.text), 0)
+  remember(frameCache, hash, parts, size, limit)
+  return parts
 }
 
 async function transform(part, state, callID) {
@@ -82,7 +100,7 @@ async function transform(part, state, callID) {
       state.extra.push(text(`Media from read call ${callID}:`), text(marker))
       return [text("Read media follows as user input.")]
     }
-    const samples = await sample(bytes, state.audio, state.limit, state.maxFrames)
+    const samples = await frames(bytes, hash, state)
     const parts = samples.map(({ mediaType, data, text: note }) => {
       if (note) return text(note)
       if (part.type === "file") return { type: "file", mime: mediaType, uri: `data:${mediaType};base64,${data}` }
@@ -170,6 +188,7 @@ export default {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("maxBytes must be a positive integer")
     const pending = new Map()
     const cache = new Map()
+    const frameCache = new Map()
     const rejected = new Map()
     const sent = new WeakMap()
     function discard(id) {
@@ -188,8 +207,9 @@ export default {
         m.id === event.model.id && m.providerID === event.model.providerID)
       const mode = model && route(model, options)
       if (!mode) return
-      const state = { ...mode, limit, maxFrames, cache, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
+      const state = { ...mode, limit, maxFrames, cache, frameCache, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
       await rewrite(event, state)
+      if (mode.claude) return
       if (!state.videos.size && !state.files.size) return
       pending.set(id, state)
       state.timer = setTimeout(() => discard(id), 120000).unref()
