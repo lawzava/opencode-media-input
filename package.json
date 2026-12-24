@@ -1,6 +1,6 @@
 {
   "name": "opencode-media-input",
-  "description": "OpenCode plugin for native video and audio input, with soundtrack-only input on Responses models without video.",
+  "description": "OpenCode plugin for video and audio attachments and media returned by the read tool.",
   "repository": { "type": "git", "url": "https://github.com/lawzava/opencode-media-input.git" },
   "version": "0.1.0",
   "license": "MIT",
