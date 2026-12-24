@@ -43,8 +43,8 @@ async function setup(id, input, options = {}, pkg) {
 const videoPackets = input => execFileSync("ffprobe", ["-v", "error", "-select_streams", "v",
   "-show_packets", "-show_data_hash", "sha256", "-show_entries", "packet=data_hash", "-of", "csv", "pipe:0"], { input })
 
-async function chatVideo(input, mime = "video/mp4") {
-  const { hooks, context, scope } = await setup("mimo-v2", ["video"])
+async function chatVideo(input, mime = "video/mp4", session) {
+  const { hooks, context, scope } = session ?? await setup("mimo-v2", ["video"])
   const content = await context(file(mime, input.toString("base64")))
   const event = { ...scope, request: new Request("http://localhost/chat/completions", {
     method: "POST", body: JSON.stringify({ messages: [{ role: "user", content }] }),
@@ -82,6 +82,60 @@ for (const format of ["mp4", "matroska"]) test(`Chat preserves longer ${format} 
     "-show_entries", "packet=pts_time", "-of", "json", "pipe:0"], { input: output })).packets
   assert.ok(Math.abs(Number(packets.at(-1).pts_time) - 9) < 0.25)
   if (format === "mp4") assert.ok(output.equals(input))
+})
+
+test("Chat retries damaged Matroska without strict padding", async () => {
+  const input = movie("matroska", 4.5)
+  const { packets } = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-select_streams", "v",
+    "-show_entries", "packet=pos", "-of", "json", "pipe:0"], { input }))
+  // Corrupt the NAL length after the four-byte Matroska block header.
+  input.writeUInt32BE(0x7fffffff, Number(packets[1].pos) + 4)
+  const output = await chatVideo(input, "video/matroska")
+  assert.match(execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name",
+    "-of", "csv", "pipe:0"], { input: output }).toString(), /h264[\s\S]*aac/)
+})
+
+test("Chat pads only the gap after delayed audio", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "media-delay-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, "delayed.mp4")
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=6",
+    "-itsoffset", "3", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=2",
+    "-c:v", "libx264", "-c:a", "aac", "-movflags", "faststart", path])
+  const input = await readFile(path)
+  const output = await chatVideo(input)
+  const { packets } = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-select_streams", "a",
+    "-show_entries", "packet=pts_time", "-of", "json", "pipe:0"], { input: output }))
+  assert.ok(Math.abs(Number(packets.at(-1).pts_time) - 6) < 0.25)
+  assert.ok(Math.abs(Number(packets[0].pts_time) - 3) < 0.25)
+  assert.deepEqual(videoPackets(output), videoPackets(input))
+})
+
+for (const stage of ["framecrc", "apad"]) test(`Chat retries ${stage} failures instead of caching fallback bytes`, async t => {
+  const session = await setup("mimo-v2", ["video"])
+  const input = movie("mp4", 4.5)
+  const mkv = movie("matroska", 4.5)
+  const dir = await mkdtemp(join(tmpdir(), "media-retry-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = process.env.PATH
+  await writeFile(join(dir, "ffmpeg"), `#!/bin/sh
+case "$*" in *${stage}*) exit 1;; esac
+PATH="\${PATH#*:}" exec ffmpeg "$@"
+`, { mode: 0o700 })
+  const send = () => chatVideo(mkv, "video/matroska", session)
+  let fallback
+  try {
+    process.env.PATH = dir + delimiter + path
+    assert.ok((await chatVideo(input, "video/mp4", session)).equals(input))
+    fallback = await send()
+  } finally {
+    process.env.PATH = path
+  }
+  assert.ok(!(await chatVideo(input, "video/mp4", session)).equals(input))
+  const end = input => Number(execFileSync("ffprobe", ["-v", "error", "-select_streams", "a",
+    "-show_entries", "packet=pts_time", "-of", "csv=p=0", "pipe:0"], { input }).toString().trim().split("\n").at(-1))
+  assert.ok(end(fallback) < 5)
+  assert.ok(end(await send()) > 5.75)
 })
 
 test("Chat preserves full-length audio and truncated faststart MP4", async t => {

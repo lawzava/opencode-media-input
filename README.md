@@ -91,7 +91,10 @@ Chat MP4 fallback below.
 - Chat caches up to eight conversion or passthrough decisions by file hash
   and input type across sessions. Converted media stays in memory up to
   `maxBytes` total until eviction or server restart. The cache does not
-  retain original bytes for passthrough.
+  retain original bytes for passthrough. It evicts the oldest entries first,
+  so histories with more than eight files can repeat conversions on every
+  step. If measurement or padding fails, Chat sends the original MP4 or
+  retries other formats without padding. It does not cache these fallbacks.
 
 - Only send media you intend to share with the selected provider. The plugin
   makes no separate network calls. It uses inline data, not paths or remote

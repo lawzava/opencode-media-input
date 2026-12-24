@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import * as zlib from "node:zlib"
 import { promisify } from "node:util"
-import { mp4, padMp4, sample } from "./media.js"
+import { chatVideo, mp4, sample } from "./media.js"
 
 const text = text => ({ type: "text", text })
 const key = e => JSON.stringify([e.sessionID, e.model.providerID, e.model.id, e.model.variant])
@@ -43,7 +43,10 @@ function inline(part, limit) {
 async function chatMedia(bytes, hash, mime, audio, { cache, limit }) {
   const key = `${audio ? "audio" : mime === "video/mp4" ? "mp4" : "video"}:${hash}`
   if (cache.has(key)) return cache.get(key) ?? bytes
-  const result = mime === "video/mp4" ? await padMp4(bytes, limit) : await mp4(bytes, audio, limit, true)
+  const { result, fallback } = audio
+    ? { result: await mp4(bytes, true, limit) }
+    : await chatVideo(bytes, limit, mime === "video/mp4")
+  if (fallback) return result
   // Remember passthrough without retaining the source. Bound both entries and bytes.
   cache.set(key, result === bytes ? null : result)
   let size = 0
