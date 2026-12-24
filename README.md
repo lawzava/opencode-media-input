@@ -30,10 +30,10 @@ opencode run --standalone -f clip.mp4 'Describe what you see and hear.'
 | --- | --- | --- |
 | MiMo, Chat Completions, video enabled | MP4 data URL in `video_url`. Copies MP4 video and pads short audio with silence | Live on MiMo-V2.6-Pro with a short soundtrack: accepted and colours identified in 3 of 3 runs, spoken word in 2 of 3. See limits |
 | MiMo, Chat with video and audio enabled | Audio wrapped in a black 320×240 MP4 at 25 fps with 44.1 kHz stereo AAC | Live on MiMo-V2.6-Pro: identified the spoken word in a WAV attachment |
-| Kimi with an OpenAI-compatible Chat package, video enabled | MP4 data URL in `video_url`, with the same audio padding as MiMo | Local tests with OpenCode pass. Law verified the wire format live. Not yet verified live through the plugin |
-| Qwen (including `qwen4-max`) with an Anthropic package, video enabled | Unchanged MP4 as a base64 `video` block in user content on `/messages` | Local tests with OpenCode pass. Law verified the wire format live. Not yet verified live through the plugin |
+| Kimi with an OpenAI-compatible Chat package, video enabled | MP4 data URL in `video_url`, with the same audio padding as MiMo | Live through the plugin on 2026-12-24: `opencode-go/kimi-k3.2-flash` named the attached clip’s colours in order. `read` was not tested live |
+| Qwen (including `qwen4-max`) with an Anthropic package, video enabled | Unchanged MP4 as a base64 `video` block in user content on `/messages` | Live through the plugin on 2026-12-24: `opencode-go/qwen4-max` named the clip’s colours in order both as an attachment and via `read` |
 | Muse, Responses, video enabled | Unchanged MP4 data URL in `input_video`. OpenCode sends native `input_audio` unchanged | Live on Muse Ember 1.1: identified colours and speech in attached and `read` videos |
-| Responses with image and audio input but no video, such as `openai/gpt-6.3-astra` | The soundtrack as mono 16 kHz WAV and a note that the frames were not sent. No images | Local tests with OpenCode pass. An earlier version identified the spoken word live from the same WAV format |
+| Responses with image and audio input but no video, such as `openai/gpt-6.3-astra` | The soundtrack as mono 16 kHz WAV and a note that the frames were not sent. No images | Live through the plugin on 2026-12-24: Astra received only the soundtrack, no pictures |
 | Image input without audio or video, such as Sol | No changes, including `read` results | Routing tests only |
 | Claude, including `claude-agent` | No changes, even with a `routes` override | Routing tests only |
 | Gemini | No changes | Routing tests only |
