@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { createHash } from "node:crypto"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
@@ -214,179 +213,6 @@ for (const [encoding, encode, decode] of [
   })
 }
 
-test("protected models override explicit routes; native audio and unrelated video stay intact", async () => {
-  for (const id of ["claude-4", "google/gemini-3", "other", "muse-spark"]) {
-    const { context } = await setup(id, ["video", "audio"], {
-      routes: { "test/claude-4": "chat", "test/google/gemini-3": "responses" },
-    })
-    const input = id.startsWith("muse") ? file("audio/wav") : file()
-    assert.ok((await context(input))[0] === input)
-  }
-})
-
-test("Claude cold samples are reproducible across parallel encoders and respect frame caps", async () => {
-  const data = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=8:d=16",
-    "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-movflags", "frag_keyframe+empty_moov",
-    "-f", "mp4", "pipe:1"], { maxBuffer: 16 * 1024 * 1024 }).toString("base64")
-  async function hashes(options) {
-    const { context } = await setup("claude", ["image"], options)
-    const parts = await context(file("video/mp4", data))
-    return parts.slice(1).map(p => createHash("sha256").update(p.media.source.data, "base64").digest("hex"))
-  }
-  const first = await hashes()
-  for (const result of await Promise.all([hashes(), hashes(), hashes()])) assert.deepEqual(result, first)
-  assert.equal(new Set(first).size, 8)
-  assert.equal(first.length, 8)
-  assert.equal((await hashes({ maxFrames: 3 })).length, 3)
-})
-
-test("Claude caches ten distinct videos, keeps earlier frames and omits only later distinct videos", async () => {
-  const { context } = await setup("claude", ["image"])
-  const videos = Array.from({ length: 11 }, (_, i) => file("video/mp4",
-    Buffer.concat([Buffer.from(clip, "base64"), Buffer.from([i])]).toString("base64")))
-  const first = await context(...videos.slice(0, 10))
-  assert.equal(first.filter(p => p.type === "media").length, 20)
-  const path = process.env.PATH
-  try {
-    process.env.PATH = "/nonexistent"
-    const next = await context(...videos, videos[0])
-    assert.equal(next.filter(p => p.type === "media").length, 22)
-    assert.deepEqual(next.slice(0, first.length), first)
-    assert.match(next[first.length].text, /10 distinct videos/)
-    assert.deepEqual(next.slice(first.length + 1), first.slice(0, 3))
-  } finally {
-    process.env.PATH = path
-  }
-})
-
-test("Claude auxiliary hooks match chat, including named frames from parallel reads", async () => {
-  const { hooks, scope } = await setup("claude", ["image"])
-  async function run(hook) {
-    const content = ["one.mp4", "two.mp4"].map(name => ({
-      type: "tool-result", name: "read", id: name, result: { type: "content", value: [
-        { type: "file", name, mime: "video/mp4", uri: `data:video/mp4;base64,${clip}` },
-      ] },
-    }))
-    const event = { ...scope, messages: [
-      { role: "user", content: [{ ...file(), filename: "start.mp4" }] }, { role: "tool", content },
-    ] }
-    await hooks[hook](event)
-    return event.messages
-  }
-  const chat = await run("context")
-  for (const hook of ["compaction", "generate"]) assert.deepEqual(await run(hook), chat)
-  assert.equal(chat[0].content[1].filename, "start.mp4 frame 1 at 0s.jpg")
-  for (const part of chat[1].content) {
-    assert.equal(part.result.value[1].name, `${part.id} frame 1 at 0s.jpg`)
-    assert.equal(part.result.value[2].name, `${part.id} frame 2 at 0.8s.jpg`)
-  }
-})
-
-test("Claude detection excludes package-only matches, Vertex and unrelated auxiliary requests", async () => {
-  for (const [id, pkg] of [["other", "@opencode/ai/providers/anthropic"], ["claude", "google-vertex"], ["mimo", "chat"]]) {
-    const { hooks, scope } = await setup(id, ["image", "video"], { routes: { [`test/${id}`]: "chat" } }, pkg)
-    for (const hook of id === "mimo" ? ["generate", "compaction"] : ["context", "generate", "compaction"]) {
-      const video = file()
-      const event = { ...scope, messages: [{ role: "user", content: [video] }] }
-      await hooks[hook](event)
-      assert.equal(event.messages[0].content[0], video)
-    }
-  }
-})
-
-test("Claude retries a transient ffmpeg failure within the same step", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "frame-retry-"))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  await writeFile(join(dir, "ffmpeg"), `#!/bin/sh
-if [ ! -f "$0.failed" ]; then echo once > "$0.failed"; exit 1; fi
-PATH="\${PATH#*:}" exec ffmpeg "$@"
-`, { mode: 0o700 })
-  const { context } = await setup("claude", ["image"])
-  const path = process.env.PATH
-  try {
-    process.env.PATH = dir + delimiter + path
-    const parts = await context(file())
-    assert.equal(await readFile(join(dir, "ffmpeg.failed"), "utf8"), "once\n")
-    assert.equal(parts[1]?.media.mediaType, "image/jpeg")
-  } finally {
-    process.env.PATH = path
-  }
-})
-
-test("Claude reuses identical attachment and read frames without running ffmpeg again", async t => {
-  const { hooks, scope } = await setup("sonnet", ["image"], {}, undefined, "claude-agent")
-  async function step(plugin = hooks) {
-    const tool = { type: "tool-result", name: "read", result: { type: "content", value: [
-      { type: "file", uri: `data:video/mp4;base64,${clip}`, mime: "video/mp4" },
-    ] } }
-    const event = { ...scope, messages: [{ role: "user", content: [file()] }, { role: "tool", content: [tool] }] }
-    await plugin.context(event)
-    return event.messages
-  }
-  const first = await step()
-  const parts = first[0].content
-  const files = first[1].content[0].result.value
-  assert.match(parts[0].text, /^Video duration: .*Frames in order:/)
-  assert.match(parts[0].text, /soundtrack is not available to this model/i)
-  assert.deepEqual(files[0], parts[0])
-  assert.ok(parts.length > 1)
-  assert.equal(files.length, parts.length)
-  for (const [i, part] of parts.entries()) {
-    if (!i) continue
-    assert.equal(part.media.mediaType, "image/jpeg")
-    assert.match(part.media.source.data, /^\/9j\//)
-    assert.equal(files[i].mime, "image/jpeg")
-    assert.equal(files[i].uri, `data:image/jpeg;base64,${part.media.source.data}`)
-  }
-  const dir = await mkdtemp(join(tmpdir(), "frame-cache-"))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  await writeFile(join(dir, "ffmpeg"), '#!/bin/sh\necho called > "$0.called"\nexit 1\n', { mode: 0o700 })
-  const path = process.env.PATH
-  try {
-    process.env.PATH = dir
-    assert.deepEqual(await step(), first)
-    await assert.rejects(readFile(join(dir, "ffmpeg.called")), { code: "ENOENT" })
-  } finally {
-    process.env.PATH = path
-  }
-  const restart = await setup("sonnet", ["image"], {}, undefined, "claude-agent")
-  assert.deepEqual(await step(restart.hooks), first)
-})
-
-test("native overrides never route Claude to the wire or change Gemini", async () => {
-  for (const api of ["chat", "responses"]) {
-    for (const id of ["claude", "anthropic", "gemini"]) {
-      const { hooks, scope, context } = await setup(id, ["image", "video", "audio"], { routes: { [`test/${id}`]: api } })
-      const video = file()
-      const audio = file("audio/wav")
-      const parts = await context(audio, video)
-      assert.equal(parts[0], audio)
-      if (id === "gemini") assert.equal(parts[1], video)
-      else {
-        assert.match(parts[1].text, /soundtrack/i)
-        assert.equal(parts[2].media.mediaType, "image/jpeg")
-      }
-      const endpoint = api === "chat" ? "chat/completions" : "responses"
-      const request = new Request(`http://localhost/${endpoint}`, { method: "POST", body: "not JSON" })
-      const event = { ...scope, request }
-      await hooks["http.request"](event)
-      assert.equal(event.request, request)
-    }
-  }
-})
-
-test("Claude retries failed sampling", async () => {
-  const { context } = await setup("claude", ["image"])
-  const path = process.env.PATH
-  try {
-    process.env.PATH = "/nonexistent"
-    assert.match((await context(file()))[0].text, /conversion failed/)
-  } finally {
-    process.env.PATH = path
-  }
-  assert.equal((await context(file()))[1].media.mediaType, "image/jpeg")
-})
-
 test("mismatched provider APIs do not replace video with a marker", async () => {
   for (const [id, pkg] of [["mimo-v2", "openai-compatible/responses"], ["muse-spark", "openai-compatible"]]) {
     const { context } = await setup(id, ["video"], {}, `@opencode/ai/providers/${pkg}`)
@@ -396,7 +222,7 @@ test("mismatched provider APIs do not replace video with a marker", async () => 
 })
 
 test("a missing ffmpeg yields a safe note", async () => {
-  const { context } = await setup("gpt", ["image"])
+  const { context } = await astra()
   const path = process.env.PATH
   try {
     process.env.PATH = "/nonexistent"
@@ -411,14 +237,14 @@ test("a hung ffmpeg is terminated after 30 seconds and reports missing coverage"
   t.after(() => rm(dir, { recursive: true, force: true }))
   await writeFile(join(dir, "ffmpeg"), "#!/usr/bin/env node\nsetTimeout(() => {}, 60000)\n", { mode: 0o700 })
   const path = process.env.PATH
-  const { context } = await setup("gpt", ["image"])
+  const { context } = await astra()
   try {
     process.env.PATH = dir + delimiter + path
     const start = performance.now()
     const [note] = await context(file())
     const elapsed = performance.now() - start
     assert.ok(elapsed >= 29000 && elapsed < 45000, `unexpected timeout: ${elapsed} ms`)
-    assert.match(note.text, /no coverage.*time limit/i)
+    assert.match(note.text, /soundtrack unavailable.*time limit/i)
   } finally {
     process.env.PATH = path
   }
@@ -488,93 +314,6 @@ test("odd-width WebM converts to even-width H.264 MP4", async () => {
   assert.equal(output.pix_fmt, "yuv420p")
 })
 
-test("Chat wraps only with both modalities and never extracts fallback audio", async () => {
-  const audio = file("audio/wav")
-  for (const input of [["video"], ["audio"]]) {
-    const { context } = await setup("mimo-v2", input)
-    assert.ok((await context(audio))[0] === audio)
-  }
-  for (const pkg of ["openai/chat", "openai-compatible"]) {
-    const { context } = await setup("custom", ["image", "audio"], {}, `@opencode/ai/providers/${pkg}`)
-    const parts = await context(file())
-    assert.ok(parts.some(p => p.media?.mediaType === "image/jpeg"))
-    assert.ok(!parts.some(p => p.media?.mediaType === "audio/wav"))
-  }
-})
-
-test("video capability required; fallback stays in context, including read files", async () => {
-  const { hooks, scope, context } = await setup("gpt", ["image", "audio"], {}, "@opencode/ai/providers/openai/responses")
-  const parts = await context(file())
-  const sources = parts.flatMap(p => p.media ? [p.media.source] : [])
-  assert.ok(sources.some(s => s.mediaType === "image/jpeg" && s.data.startsWith("/9j/")))
-  assert.ok(sources.some(s => s.mediaType === "audio/wav" && s.data.startsWith("UklG")))
-  const request = new Request("http://localhost/v1/responses", { method: "POST", body: "{}" })
-  const event = { ...scope, request }
-  await hooks["http.request"](event)
-  assert.equal(event.request, request)
-  await hooks["http.response"]({ ...event, response: new Response(null, { status: 422 }) })
-  assert.match((await context(file()))[0].text, /rejected/)
-
-  const openai = await setup("gpt", ["image"])
-  const tool = { type: "tool-result", name: "read", result: { type: "content", value: [
-    { type: "file", uri: `data:video/mp4;base64,${clip}`, mime: "video/mp4" },
-  ] } }
-  const turn = { ...openai.scope, messages: [{ role: "tool", content: [tool] }] }
-  await openai.hooks.context(turn)
-  const files = turn.messages[0].content[0].result.value.filter(p => p.type === "file")
-  assert.ok(files.length && files.every(p => p.mime === "image/jpeg"))
-})
-
-const pixel = part => execFileSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "scale=1:1",
-  "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], { input: Buffer.from(part.media.source.data, "base64") })
-
-test("a resolution change does not reset sampling before the final blue frame", async t => {
-  const cwd = await mkdtemp(join(tmpdir(), "media-resolution-"))
-  t.after(() => rm(cwd, { recursive: true, force: true }))
-  for (const [name, size, duration] of [["first", "64x64", 5], ["second", "96x80", 37]]) {
-    execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=red:s=${size}:r=25:d=${duration}`,
-      "-vf", "drawbox=color=blue:t=fill:enable=eq(n\\,924)", "-c:v", "libvpx-vp9", `${name}.webm`], { cwd })
-  }
-  await writeFile(join(cwd, "list.txt"), "file first.webm\nfile second.webm\n")
-  const video = execFileSync("ffmpeg", ["-v", "error", "-f", "concat", "-i", "list.txt",
-    "-c", "copy", "-f", "webm", "pipe:1"], { cwd })
-  const { context } = await setup("gpt", ["image"], { maxFrames: 2 })
-  const [note, ...frames] = await context(file("video/webm", video.toString("base64")))
-  assert.match(note.text, /42s.*0s, 41\.96s/)
-  assert.equal(frames.length, 2)
-  assert.ok(pixel(frames[0])[0] > 220)
-  assert.ok(pixel(frames[1])[2] > 220)
-})
-
-test("whole-video sampling follows VFR timestamps and includes the actual last frame", async () => {
-  // Non-seekable WebM with no duration header. One frame/s then four; only the last is blue.
-  const video = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64:r=4:d=42",
-    "-vf", "drawbox=color=blue:t=fill:enable=eq(n\\,167),select=gte(t\\,20)+not(mod(n\\,4))",
-    "-fps_mode", "vfr", "-c:v", "libvpx-vp9", "-f", "webm", "pipe:1"])
-  for (const [options, count] of [[{}, 16], [{ maxFrames: 4 }, 4], [{ maxFrames: 2 }, 2]]) {
-    const { context } = await setup("gpt", ["image"], options)
-    const [note, ...frames] = await context(file("video/webm", video.toString("base64")))
-    assert.equal(frames.length, count)
-    assert.ok(pixel(frames[0])[0] > 220)
-    assert.ok(pixel(frames.at(-1))[2] > 220)
-    const times = [...note.text.matchAll(/(\d+(?:\.\d+)?)s/g)].map(match => Number(match[1]))
-    assert.equal(times.shift(), 42)
-    assert.equal(times.length, count)
-    assert.equal(times[0], 0)
-    assert.equal(times.at(-1), 41.75)
-    for (let i = 1; i < count - 1; i++) {
-      assert.ok(times[i] > times[i - 1])
-      assert.ok(Math.abs(times[i] - i * 42 / (count - 1)) < 1)
-    }
-  }
-  const limited = await setup("gpt", ["image"], { maxBytes: video.length })
-  assert.match((await limited.context(file("video/webm", video.toString("base64"))))[0].text, /coverage.*limit/i)
-})
-
-test("maxFrames must be an integer from 2 through 16", async () => {
-  for (const maxFrames of [1, 17, 3.5]) await assert.rejects(setup("gpt", ["image"], { maxFrames }), /maxFrames/)
-})
-
 test("MiMo wraps audio as an MP4 with sound; failed conversion yields a note", async () => {
   const { context, hooks, scope } = await setup("mimo-v2", ["video", "audio"])
   const content = await context(file("audio/mp4"))
@@ -593,4 +332,164 @@ test("MiMo wraps audio as an MP4 with sound; failed conversion yields a note", a
     assert.deepEqual([audio.codec_name, audio.sample_rate, audio.channels], ["aac", "44100", 2])
   }
   assert.match((await context(file("audio/wav", "AAAA")))[0].text, /ffmpeg/)
+})
+
+const providers = "@opencode/ai/providers"
+const astra = () => setup("gpt-6.3-astra", ["text", "image", "audio"], {}, `${providers}/openai/responses`, "openai")
+const readFileResult = (name = "read") => ({ type: "tool-result", name, id: "call_read", result: { type: "content", value: [
+  text("Read clip.mp4"), { type: "file", mime: "video/mp4", name: "clip.mp4", uri: `data:video/mp4;base64,${clip}` },
+] } })
+
+test("Claude, Gemini and models without a native route pass through every hook untouched", async () => {
+  const video = ["text", "image", "audio", "video"]
+  const cases = [
+    ["gpt-6.1-sol", ["text", "image"], "openai/responses", "openai"],
+    ["custom", ["image", "audio"], "openai-compatible"],
+    ["custom", ["audio"], "openai/responses"],
+    ["other", video, "openai-compatible"],
+    ["other", video, "anthropic"],
+    ["kimi-k3", ["text", "image"], "openai-compatible"],
+    ["kimi-k3", video, "anthropic"],
+    ["qwen4-max", ["text", "image"], "anthropic"],
+    ["qwen4-max", video, "openai-compatible"],
+    ["qwen4-max", video, "google-vertex-messages"],
+    ["other", video, "openai-compatible", "kimi-gateway"],
+    ["other", video, "anthropic", "qwen-gateway"],
+  ]
+  for (const [id, input, pkg, provider] of cases) await unchanged(id, input, pkg, provider)
+  for (const api of ["chat", "responses", "off", undefined]) {
+    for (const [id, provider] of [["claude-opus-5-6"], ["sonnet", "claude-agent"], ["opus", "anthropic"], ["qwen-claude"], ["gemini-3"]]) {
+      for (const pkg of ["anthropic", "openai-compatible", "openai/responses"]) {
+        for (const input of [video, ["image"], ["image", "audio"]]) await unchanged(id, input, pkg, provider, api)
+      }
+    }
+  }
+  for (const api of ["chat", "responses", "off"]) await unchanged("qwen4-max", video, "anthropic", "test", api)
+  await unchanged("kimi-k3", video, "openai-compatible", "test", "off")
+
+  async function unchanged(id, input, pkg, provider = "test", api) {
+    const label = JSON.stringify([id, input, pkg, provider, api])
+    const options = api ? { routes: { [`${provider}/${id}`]: api } } : {}
+    const { hooks, scope } = await setup(id, input, options, `${providers}/${pkg}`, provider)
+    assert.deepEqual(Object.keys(hooks).sort(), ["context", "http.request", "http.response"])
+    const messages = [{ role: "user", content: [file(), file("audio/wav")] }, { role: "tool", content: [readFileResult()] }]
+    const event = { ...scope, messages }
+    const before = structuredClone(messages.map(m => m.role === "tool" ? m : m.content.map(p => p.media.source)))
+    await hooks.context(event)
+    assert.equal(event.messages, messages, label)
+    assert.deepEqual(messages.map(m => m.role === "tool" ? m : m.content.map(p => p.media.source)), before, label)
+    for (const endpoint of ["chat/completions", "responses", "messages"]) {
+      const request = new Request(`http://localhost/${endpoint}`, { method: "POST", body: "not JSON" })
+      const wire = { ...scope, request }
+      await hooks["http.request"](wire)
+      assert.equal(wire.request, request, label)
+    }
+  }
+})
+
+test("Chat wraps audio only with both modalities; Muse keeps native audio", async () => {
+  const audio = file("audio/wav")
+  for (const [id, input] of [["mimo-v2", ["video"]], ["mimo-v2", ["audio"]], ["muse-spark", ["video", "audio"]]]) {
+    const { context } = await setup(id, input)
+    assert.ok((await context(audio))[0] === audio)
+  }
+})
+
+for (const [id, pkg, endpoint] of [
+  ["kimi-k3.1-pro", "openai-compatible", "chat/completions"],
+  ["qwen4-max", "anthropic", "messages"],
+  ["qwen3.8-max", "anthropic-compatible", "messages"],
+]) test(`${id} sends native video from attachments and read`, async () => {
+  const { hooks, scope } = await setup(id, ["text", "image/png", "video/mp4"], {}, `${providers}/${pkg}`, "opencode-go")
+  const kimi = pkg === "openai-compatible"
+  const event = { ...scope, messages: [
+    { role: "user", content: [text("Look"), file()] },
+    { role: "tool", content: [readFileResult(), readFileResult("grep")] },
+  ] }
+  await hooks.context(event)
+  const [user, tool, extra] = event.messages
+  assert.deepEqual(tool.content[0].result.value, [text("Read clip.mp4"), text("Read media follows as user input.")])
+  assert.equal(tool.content[1].result.value[1].type, "file")
+  assert.equal(extra.role, "user")
+  assert.match(extra.content[0].text, /call_read/)
+  const cache = { type: "ephemeral", ttl: "1h" }
+  const nested = { role: "user", content: [{ type: "tool_result", tool_use_id: "call_read", content: [user.content[1]] }] }
+  const messages = [
+    { role: "user", content: [user.content[0], { ...user.content[1], cache_control: cache }] },
+    ...(kimi ? [] : [nested]),
+    { role: "user", content: extra.content },
+  ]
+  const wire = { ...scope, request: new Request(`http://localhost/v1/${endpoint}`, {
+    method: "POST", body: JSON.stringify({ messages }),
+  }) }
+  await hooks["http.request"](wire)
+  const result = (await wire.request.json()).messages
+  const block = kimi
+    ? { type: "video_url", video_url: { url: `data:video/mp4;base64,${clip}` } }
+    : { type: "video", source: { type: "base64", media_type: "video/mp4", data: clip } }
+  assert.deepEqual(result[0].content, [text("Look"), { ...block, cache_control: cache }])
+  assert.deepEqual(result.at(-1).content, [extra.content[0], block])
+  // A marker inside a tool result is never expanded.
+  if (!kimi) assert.deepEqual(result[1], nested)
+  await hooks["http.response"]({ ...wire, response: new Response(null, { status: 400 }) })
+  const retry = { ...scope, messages: [{ role: "user", content: [file()] }] }
+  await hooks.context(retry)
+  assert.match(retry.messages[0].content[0].text, /rejected/)
+})
+
+test("cache hints on replaced video parts survive", async () => {
+  const cache = { type: "ephemeral" }
+  const { context } = await setup("qwen4-max", ["video"], {}, `${providers}/anthropic`)
+  assert.deepEqual((await context({ ...file(), cache }))[0].cache, cache)
+})
+
+test("Qwen converts non-MP4 video to MP4", async () => {
+  const { hooks, scope, context } = await setup("qwen4-max", ["video"], {}, `${providers}/anthropic`)
+  const content = await context(file("video/matroska", movie("matroska", 1).toString("base64")))
+  const wire = { ...scope, request: new Request("http://localhost/v1/messages", {
+    method: "POST", body: JSON.stringify({ messages: [{ role: "user", content }] }),
+  }) }
+  await hooks["http.request"](wire)
+  const { source } = (await wire.request.json()).messages[0].content[0]
+  assert.equal(source.media_type, "video/mp4")
+  assert.equal(Buffer.from(source.data, "base64").toString("latin1", 4, 8), "ftyp")
+})
+
+test("Responses image and audio models get only the soundtrack and one note", async () => {
+  const { hooks, scope, context } = await astra()
+  const wav = file("audio/wav")
+  const event = { ...scope, messages: [
+    { role: "user", content: [file(), wav] }, { role: "tool", content: [readFileResult()] },
+  ] }
+  await hooks.context(event)
+  assert.equal(event.messages.length, 2)
+  const [note, sound, native, ...rest] = event.messages[0].content
+  assert.equal(rest.length, 0)
+  assert.match(note.text, /frames not sent.*no native video/i)
+  assert.equal(sound.media.mediaType, "audio/wav")
+  assert.match(sound.media.source.data, /^UklG/)
+  assert.equal(native, wav)
+  const value = event.messages[1].content[0].result.value
+  assert.deepEqual(value, [text("Read clip.mp4"), note,
+    { type: "file", mime: "audio/wav", uri: `data:audio/wav;base64,${sound.media.source.data}` }])
+  const request = new Request("http://localhost/v1/responses", { method: "POST", body: "{}" })
+  const wire = { ...scope, request }
+  await hooks["http.request"](wire)
+  assert.equal(wire.request, request)
+  await hooks["http.response"]({ ...wire, response: new Response(null, { status: 422 }) })
+  assert.match((await context(file()))[0].text, /rejected/)
+})
+
+test("a video without a soundtrack yields one note", async () => {
+  const silent = execFileSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-an", "-c:v", "copy",
+    "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"], { input: Buffer.from(clip, "base64") })
+  const { hooks, scope, context } = await astra()
+  const parts = await context(file("video/mp4", silent.toString("base64")))
+  assert.equal(parts.length, 1)
+  assert.match(parts[0].text, /frames not sent.*soundtrack/i)
+  // Nothing from this file was sent, so a later error must not blame it.
+  const wire = { ...scope, request: new Request("http://localhost/v1/responses", { method: "POST", body: "{}" }) }
+  await hooks["http.request"](wire)
+  await hooks["http.response"]({ ...wire, response: new Response(null, { status: 400 }) })
+  assert.deepEqual(await context(file("video/mp4", silent.toString("base64"))), parts)
 })

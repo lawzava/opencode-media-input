@@ -29,6 +29,21 @@ function chat(read) {
   return chunk({ role: "assistant", ...delta }, null) + chunk({}, read ? "tool_calls" : "stop") + "data: [DONE]\n\n"
 }
 
+function anthropic(read) {
+  const block = read
+    ? { start: { type: "tool_use", id: "call_1", name: call.name, input: {} }, delta: { type: "input_json_delta", partial_json: call.arguments } }
+    : { start: { type: "text", text: "" }, delta: { type: "text_delta", text: "complete" } }
+  return [
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "qwen4-max", content: [],
+      stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: block.start },
+    { type: "content_block_delta", index: 0, delta: block.delta },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: read ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+    { type: "message_stop" },
+  ].map(e => `event: ${e.type}\n` + sse(e)).join("")
+}
+
 function responses(read) {
   const item = read
     ? { id: "fc_1", type: "function_call", call_id: "call_1", ...call }
@@ -78,11 +93,28 @@ async function continueAfterRejection(cwd, env) {
   }
 }
 
-for (const model of ["mimo-local", "muse-local", "gpt-local", "mimo-reject"]) {
-  const isChat = model.startsWith("mimo")
+const protocols = {
+  chat: { path: "/v1/chat/completions", reply: chat, url: p => p.type === "video_url" && p.video_url.url },
+  responses: { path: "/v1/responses", reply: responses, url: p => p.type === "input_video" && p.video_url },
+  messages: { path: "/v1/messages", reply: anthropic,
+    url: p => p.type === "video" && p.source.type === "base64" && `data:${p.source.media_type};base64,${p.source.data}` },
+}
+const note = "Video frames not sent"
+
+for (const [model, protocol, pkg, input] of [
+  ["mimo-local", "chat", "openai-compatible", ["audio", "video/mp4"]],
+  ["kimi-local", "chat", "openai-compatible", ["image", "video/mp4"]],
+  ["qwen4-max", "messages", "anthropic", ["image", "video/mp4"]],
+  ["muse-local", "responses", "meta/responses", ["audio", "video/mp4"]],
+  ["gpt-local", "responses", "openai/responses", ["audio", "image"]],
+  ["mimo-reject", "chat", "openai-compatible", ["audio", "video/mp4"]],
+]) {
+  const { path, reply, url } = protocols[protocol]
+  const isChat = protocol === "chat"
+  const hearsAudio = input.includes("audio")
   const reject = model === "mimo-reject"
   const fallback = model === "gpt-local"
-  test(`standalone ${model}: ${reject ? "400 then same-session continuation" : "gzip attachment then read"}`, async t => {
+  test(`standalone ${model}: ${reject ? "400 then same-session continuation" : "attachment then read"}`, async t => {
     const dir = await mkdtemp(join(tmpdir(), "media-test-"))
     t.after(() => rm(dir, { recursive: true, force: true }))
     const expected = []
@@ -96,7 +128,7 @@ for (const model of ["mimo-local", "muse-local", "gpt-local", "mimo-reject"]) {
     }
     const seen = []
     const server = createServer(async (req, res) => {
-      if (req.url !== (isChat ? "/v1/chat/completions" : "/v1/responses")) return res.writeHead(404).end()
+      if (new URL(req.url, "http://localhost").pathname !== path) return res.writeHead(404).end()
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
       const gzip = req.headers["content-encoding"] === "gzip"
@@ -104,14 +136,14 @@ for (const model of ["mimo-local", "muse-local", "gpt-local", "mimo-reject"]) {
       const body = JSON.parse(gzip ? gunzipSync(data) : data)
       const messages = body.messages ?? body.input
       const parts = messages.filter(m => m.role === "user").flatMap(m => m.content)
-      const videos = parts.filter(p => p.type === (isChat ? "video_url" : "input_video"))
-      const urls = videos.map(p => isChat ? p.video_url.url : p.video_url)
+      // Only top-level user parts count, so media nested in a tool result fails the test.
+      const urls = parts.map(url).filter(Boolean)
       const audio = messages.flatMap(m => m.content ?? m.output ?? [])
         .filter(p => p.type === "input_audio").map(p => p.audio_url)
       const primary = body.tools?.some(tool => (tool.function ?? tool).name === "read")
       if (reject && primary) {
         const content = JSON.stringify(messages)
-        seen.push({ gzip, video: urls.includes(expected[0]), count: videos.length,
+        seen.push({ gzip, video: urls.includes(expected[0]), count: urls.length,
           note: content.includes("provider rejected"), continuation: content.includes("Continue without video") })
         if (seen.length === 1) return res.writeHead(400, { "content-type": "application/json" })
           .end(JSON.stringify({ error: { message: "Unsupported video", type: "invalid_request_error" } }))
@@ -120,16 +152,17 @@ for (const model of ["mimo-local", "muse-local", "gpt-local", "mimo-reject"]) {
       const read = primary && !seen.length
       if (primary && fallback) {
         const images = messages.flatMap(m => m.content ?? m.output ?? [])
-          .filter(p => p.type === "input_image" && p.image_url.startsWith("data:image/jpeg;base64,"))
+          .filter(p => p.type === "input_image")
+        const notes = JSON.stringify(messages).split(note).length - 1
         const tracks = new Set(audio.filter(url => url !== wav && url?.startsWith("data:audio/wav;base64,UklG")))
         seen.push({ gzip, stream: body.stream, audio: audio.includes(wav) && tracks.size === (read ? 1 : 2),
-          attached: images.length > 0, read: new Set(images.map(p => p.image_url)).size > 1 })
+          attached: images.length === 0 && notes >= 1, read: images.length === 0 && notes === 2 })
       } else if (primary) {
         const wrapped = urls.filter(url => !expected.includes(url))
         seen.push({ gzip, stream: body.stream, attached: urls.includes(expected[0]), read: urls.includes(expected[1]),
-          audio: isChat ? wrapped.length === 1 && hasSoundtrack(wrapped[0]) : audio.includes(wav) })
+          audio: !hearsAudio ? wrapped.length === 0 : isChat ? wrapped.length === 1 && hasSoundtrack(wrapped[0]) : audio.includes(wav) })
       }
-      res.writeHead(200, { "content-type": "text/event-stream" }).end(isChat ? chat(read) : responses(read))
+      res.writeHead(200, { "content-type": "text/event-stream" }).end(reply(read))
     })
     server.listen(0, "127.0.0.1")
     await once(server, "listening")
@@ -139,9 +172,9 @@ for (const model of ["mimo-local", "muse-local", "gpt-local", "mimo-reject"]) {
       plugins: [join(import.meta.dirname, "..")],
       providers: { local: {
         name: "Local",
-        package: `@opencode/ai/providers/${isChat ? "openai-compatible" : fallback ? "openai/responses" : "meta/responses"}`,
+        package: `@opencode/ai/providers/${pkg}`,
         settings: { baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "fixture", encoding: "gzip" },
-        models: { [model]: { name: model, capabilities: { tools: true, input: ["text", "audio", fallback ? "image" : "video/mp4"], output: ["text"] },
+        models: { [model]: { name: model, capabilities: { tools: true, input: ["text", ...input], output: ["text"] },
           limit: { context: 100000, output: 10000 } } },
       } },
     }
