@@ -27,7 +27,7 @@ opencode run --standalone -f clip.mp4 'Describe what you see and hear.'
 
 | Model and route | Input to the model | Verification on OpenCode 2.6.6 |
 | --- | --- | --- |
-| MiMo, Chat Completions, video enabled | MP4 data URL in `video_url`. Copies MP4 video and pads short audio with silence | Live on MiMo-V2.6-Pro, one run with a short soundtrack: request accepted and colours identified, spoken word **not** reported. See limits |
+| MiMo, Chat Completions, video enabled | MP4 data URL in `video_url`. Copies MP4 video and pads short audio with silence | Live on MiMo-V2.6-Pro with a short soundtrack: accepted and colours identified in 3 of 3 runs, spoken word in 2 of 3. See limits |
 | MiMo, Chat with video and audio enabled | Audio wrapped in a black 320×240 MP4 at 25 fps with 44.1 kHz stereo AAC | Live on MiMo-V2.6-Pro: identified the spoken word in a WAV attachment |
 | Muse, Responses, video enabled | Unchanged MP4 data URL in `input_video`. OpenCode sends native `input_audio` unchanged | Live on Muse Ember 1.1: identified colours and speech in attached and `read` videos |
 | Image input without video, including OpenAI | Up to 16 JPEGs across the whole video, with duration and frame timestamps. On supported Responses models, also a mono 16 kHz WAV soundtrack | Local and live `openai/gpt-6.3-astra#low` via ChatGPT. Astra identified a colour visible only in the final second of a 42-second attachment, the last frame at 41.96 s and the spoken word |
@@ -82,9 +82,8 @@ Chat MP4 fallback below.
 - MiMo-V2.6-Pro rejected a 6 s MP4 with 4.5 s of audio (HTTP 400) but accepted
   a fully re-encoded copy with 6.07 s of audio, and named its spoken word. The
   exact cause is unconfirmed. A different clip with stream-copied video and
-  padded audio was also accepted, but the model reported no speech although
-  the file contains it. Do not
-  rely on MiMo hearing a padded soundtrack.
+  padded audio was accepted in 3 of 3 runs. The model named the spoken word in
+  2 and once reported no speech, so it can miss audio.
   For MP4 attachments and `read`, Chat measures packet end times. If audio
   ends more than 0.25 s before video, Chat copies the video stream and pads
   the audio with silence. Otherwise it sends the original MP4, including
