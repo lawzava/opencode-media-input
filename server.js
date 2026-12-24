@@ -9,13 +9,15 @@ const protectedModel = /gemini|generate-content|google-vertex/i
 
 function route(model, options) {
   const { providerID, id, modelID, family, name, package: pkg = "" } = model
-  const names = [providerID, model.canonical, id, modelID, family, name, pkg].join(" ")
+  const identity = [providerID, id, modelID, family, name].join(" ")
+  const names = [identity, model.canonical, pkg].join(" ")
   if (protectedModel.test(names)) return
   const supports = kind => model.capabilities.input.some(s => s === kind || s.startsWith(`${kind}/`))
   const api = options.routes?.[`${providerID}/${id}`] ??
     (/\bmimo\b/i.test(names) ? "chat" : /\bmuse\b/i.test(names) ? "responses" : undefined)
   if (api === "off") return
-  if (/claude|anthropic/i.test(names)) return supports("image") ? { claude: true, audio: false } : undefined
+  if (/claude|anthropic/i.test(identity)) return supports("image") ? { claude: true, audio: false } : undefined
+  if (/claude|anthropic/i.test(names)) return
   const chat = /\/(?:chat|chat-completions|openai-compatible)$/.test(pkg)
   const responses = /\/(?:responses|openai|meta)$/.test(pkg)
   if (supports("video")) {
@@ -41,13 +43,13 @@ function inline(part, limit) {
   return bytes
 }
 
-function remember(cache, key, value, size, limit) {
+function remember(cache, key, value, size, limit, entries) {
   if (size > limit) return
   cache.set(key, { value, size })
   let total = 0
   for (const entry of cache.values()) total += entry.size
   for (const [oldest, entry] of cache) {
-    if (cache.size <= 8 && total <= limit) break
+    if (cache.size <= entries && total <= limit) break
     total -= entry.size
     cache.delete(oldest)
   }
@@ -62,7 +64,7 @@ async function chatMedia(bytes, hash, mime, audio, { cache, limit }) {
   if (fallback) return result
   // Remember passthrough without retaining the source. Bound both entries and bytes.
   const value = result === bytes ? null : result
-  remember(cache, key, value, value?.length ?? 0, limit)
+  remember(cache, key, value, value?.length ?? 0, limit, 8)
   return result
 }
 
@@ -70,10 +72,11 @@ async function frames(bytes, hash, { claude, frameCache, audio, limit, maxFrames
   if (!claude) return sample(bytes, audio, limit, maxFrames)
   // Claude fingerprints earlier tool results and attachments, including the image bytes.
   if (frameCache.has(hash)) return frameCache.get(hash).value
-  const parts = await sample(bytes, false, limit, maxFrames)
+  const encode = () => sample(bytes, false, limit, Math.min(8, maxFrames), true)
+  const parts = await encode().catch(encode)
   parts[0].text += " The soundtrack is not available to this model."
-  const size = parts.reduce((sum, part) => sum + Buffer.byteLength(part.data ?? part.text), 0)
-  remember(frameCache, hash, parts, size, limit)
+  const size = parts.reduce((sum, part) => sum + Buffer.byteLength(part.data ?? part.text) + (part.timestamp?.length ?? 0), 0)
+  remember(frameCache, hash, parts, size, limit, 64)
   return parts
 }
 
@@ -88,6 +91,11 @@ async function transform(part, state, callID) {
     return [text(error instanceof RangeError ? "Media omitted: file exceeds the size limit. No coverage." : "Media requires valid inline data.")]
   }
   const hash = createHash("sha256").update(bytes).digest("hex")
+  if (state.claude) {
+    // Reserve in history order, even on failure, so later clips cannot displace earlier ones.
+    if (state.files.size >= 10 && !state.files.has(hash)) return [text("Video omitted: only the first 10 distinct videos are sampled.")]
+    state.files.add(hash)
+  }
   if (state.rejected.has(hash)) return [text("Media omitted: provider rejected a previous request with this file.")]
   try {
     if (state.api) {
@@ -101,11 +109,13 @@ async function transform(part, state, callID) {
       return [text("Read media follows as user input.")]
     }
     const samples = await frames(bytes, hash, state)
-    const parts = samples.map(({ mediaType, data, text: note }) => {
+    const parts = samples.map(({ mediaType, data, text: note, timestamp }, index) => {
       if (note) return text(note)
-      if (part.type === "file") return { type: "file", mime: mediaType, uri: `data:${mediaType};base64,${data}` }
+      const sourceName = part.filename || part.name || (callID ? `read-${callID}` : `video-${hash.slice(0, 12)}`)
+      const name = timestamp && `${sourceName} frame ${index} at ${timestamp}.jpg`
+      if (part.type === "file") return { type: "file", mime: mediaType, uri: `data:${mediaType};base64,${data}`, ...(name && { name }) }
       const source = { type: "base64", mediaType, data }
-      return { type: "media", media: new part.media.constructor({ source }) }
+      return { type: "media", media: new part.media.constructor({ source }), ...(name && { filename: name }) }
     })
     state.files.add(hash)
     return parts
@@ -198,22 +208,25 @@ export default {
       state.videos.clear()
       pending.delete(id)
     }
-    await ctx.session.hook("context", async event => {
+    async function prepare(event, auxiliary) {
       const id = key(event)
-      discard(id)
+      if (!auxiliary) discard(id)
       if (!event.messages.some(m => m.content.some(p => candidate(p) ||
         (readResult(p) && p.result.value.some(candidate))))) return
       const model = (await ctx.model.list()).data.find(m =>
         m.id === event.model.id && m.providerID === event.model.providerID)
       const mode = model && route(model, options)
-      if (!mode) return
+      if (!mode || (auxiliary && !mode.claude)) return
       const state = { ...mode, limit, maxFrames, cache, frameCache, videos: new Map(), files: new Set(), extra: [], rejected: rejected.get(id) ?? new Set() }
       await rewrite(event, state)
       if (mode.claude) return
       if (!state.videos.size && !state.files.size) return
       pending.set(id, state)
       state.timer = setTimeout(() => discard(id), 120000).unref()
-    })
+    }
+    await ctx.session.hook("context", event => prepare(event, false))
+    await ctx.session.hook("compaction", event => prepare(event, true))
+    await ctx.session.hook("generate", event => prepare(event, true))
     await ctx.session.hook("http.request", async event => {
       if (event.kind !== "primary") return
       const state = pending.get(key(event))

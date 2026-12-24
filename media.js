@@ -2,7 +2,7 @@ import { execFile } from "node:child_process"
 
 // cache: makes stdin seekable for MP4s with a trailing index. Never allow
 // playlists, network protocols, file references or caller-supplied arguments.
-function convert(bytes, args, limit, timestamps) {
+function convert(bytes, args, limit, timestamps, encoderThreads = 2) {
   return new Promise((resolve, reject) => {
     const child = execFile("ffmpeg", [
       "-nostdin", "-v", "quiet", "-max_alloc", "134217728", "-threads", "2",
@@ -11,7 +11,7 @@ function convert(bytes, args, limit, timestamps) {
       // Reinitializing on a resolution change resets the sampling filters' frame counters.
       ...(timestamps ? ["-reinit_filter", "0"] : []),
       "-read_ahead_limit", "-1", "-i", "cache:pipe:0",
-      "-map_metadata", "-1", "-threads", "2", ...args, "pipe:1",
+      "-map_metadata", "-1", "-threads", String(encoderThreads), ...args, "pipe:1",
     ], { encoding: "buffer", timeout: 30000, killSignal: "SIGKILL", maxBuffer: limit,
       env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, SystemRoot: process.env.SystemRoot } },
     (error, output, metadata) => {
@@ -79,7 +79,7 @@ const stamp = "metadata=mode=add:key=sample:value=1,metadata=mode=print:key=samp
 const video = ["-map", "0:V:0", "-fps_mode", "passthrough", "-enc_time_base", "1:1000000"]
 const seconds = us => `${us / 1000000}s`
 
-export async function sample(bytes, audio, limit, maxFrames = 16) {
+export async function sample(bytes, audio, limit, maxFrames = 16, stable = false) {
   // Decode to the end: piped containers need not have an index or a duration.
   // setpts would erase frame durations, so subtract the first PTS ourselves.
   const first = []
@@ -103,8 +103,10 @@ export async function sample(bytes, audio, limit, maxFrames = 16) {
   const scale = "scale='max(2,min(768,min(iw,768*iw/ih)))':'max(2,round(ow*ih/iw/2)*2)'"
   const images = await convert(bytes, [
     ...video, "-vf", `settb=AVTB,select='${select}',${stamp},${scale}`,
-    "-frames:v", String(slots), "-c:v", "mjpeg", "-f", "image2pipe",
-  ], limit, times)
+    "-frames:v", String(slots), "-c:v", "mjpeg",
+    // Keep cold encodes of fingerprinted history independent of encoder scheduling.
+    ...(stable ? ["-q:v", "3"] : []), "-f", "image2pipe",
+  ], limit, times, stable ? 1 : 2)
   const parts = []
   for (let start = 0; start < images.length;) {
     const end = images.indexOf(Buffer.from([0xff, 0xd9]), start)
@@ -113,6 +115,7 @@ export async function sample(bytes, audio, limit, maxFrames = 16) {
     start = end + 2
   }
   if (parts.length !== times.length || times.length < Math.min(2, count)) throw new Error("incomplete sample")
+  if (stable) parts.forEach((part, i) => { part.timestamp = seconds(times[i] - first[0]) })
   parts.unshift({ text: `Video duration: ${seconds(duration)}. Frames in order: ${times.map(t => seconds(t - first[0])).join(", ")}.` })
   if (audio) {
     try {

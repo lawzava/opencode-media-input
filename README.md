@@ -31,7 +31,7 @@ opencode run --standalone -f clip.mp4 'Describe what you see and hear.'
 | MiMo, Chat with video and audio enabled | Audio wrapped in a black 320×240 MP4 at 25 fps with 44.1 kHz stereo AAC | Live on MiMo-V2.6-Pro: identified the spoken word in a WAV attachment |
 | Muse, Responses, video enabled | Unchanged MP4 data URL in `input_video`. OpenCode sends native `input_audio` unchanged | Live on Muse Ember 1.1: identified colours and speech in attached and `read` videos |
 | Image input without video, including OpenAI | Up to 16 JPEGs across the whole video, with duration and frame timestamps. On supported Responses models, also a mono 16 kHz WAV soundtrack | Local and live `openai/gpt-6.3-astra#low` via ChatGPT. Astra identified a colour visible only in the final second of a 42-second attachment, the last frame at 41.96 s and the spoken word |
-| Claude with image input, including `claude-agent` | JPEG frames, duration, timestamps and a note that the soundtrack is unavailable. Applies to attachments and `read` | Local tests pass. Live verification pending |
+| Claude with image input, including `claude-agent` | Up to 8 JPEGs per video for the first 10 distinct videos, duration, timestamps and a note that the soundtrack is unavailable. Applies to attachments and `read` | Local tests pass. Live verification pending |
 | Gemini | No changes | Routing tests only |
 
 The local server checks request structure, not whether a provider accepts or
@@ -72,8 +72,10 @@ yield fewer frames.
 `routes` uses exact `providerID/modelID` keys. Set `chat` or `responses` for
 compatible video models, or `off` to skip a model. Overrides do not add input
 capabilities. Claude ignores native route overrides even if it declares video
-input. Only the context hook handles Claude video. It never rewrites Claude
-HTTP requests or changes audio-only files. `off` still disables sampling.
+input. The plugin replaces Claude video in `context`, `compaction` and
+`generate` messages only. It never rewrites Claude HTTP requests or changes
+audio-only files. `off` still disables sampling. Claude on `google-vertex`
+is excluded, as are non-Claude models using an Anthropic package.
 
 The default 32 MiB decoded file limit leaves room for base64
 under a 50 MB limit. It applies to files the plugin processes, not the total
@@ -115,12 +117,19 @@ Chat MP4 fallback below.
   model gets a note instead of partial frames, and the plugin skips audio.
   If only audio extraction fails, the model still gets the frames and a note.
   Each model step can repeat sampling for files in the history.
+- Claude gets at most 8 frames per video, or fewer if `maxFrames` is lower.
+  Each frame name includes the source filename (or a fallback ID), frame
+  number and timestamp. The first 10 distinct video hashes in message order
+  get sampling slots, even if sampling fails. Repeats reuse their slot.
+  Later distinct videos get an omission note, so appending a message does
+  not displace earlier frames.
 - Claude checks earlier messages for changes before resuming a session.
-  To keep frames identical and avoid repeated sampling, the plugin caches
-  successful Claude samples by file hash in memory across sessions. It keeps
-  up to eight entries and `maxBytes` total for base64 images and text, oldest
-  evicted first. Larger results, evicted clips and failures are sampled again
-  on the next step. A server restart clears the cache.
+  The plugin uses one JPEG encoder thread and fixed quality for Claude.
+  It caches successful samples by file hash in memory across sessions, up
+  to 64 entries and `maxBytes` total for base64 images and text, oldest
+  evicted first. Larger results and evicted clips are sampled again on the
+  next step. A server restart clears the cache. Sampling failures get one
+  retry before a failure note and are never cached.
 - For native video, temporary random markers refer to in-memory data. The
   plugin restores them in primary HTTP requests (plain, gzip or zstd), not
   WebSocket messages. A file from `read` travels as subsequent user input.

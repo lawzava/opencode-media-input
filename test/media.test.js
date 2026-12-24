@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
@@ -220,6 +221,95 @@ test("protected models override explicit routes; native audio and unrelated vide
     })
     const input = id.startsWith("muse") ? file("audio/wav") : file()
     assert.ok((await context(input))[0] === input)
+  }
+})
+
+test("Claude cold samples are reproducible across parallel encoders and respect frame caps", async () => {
+  const data = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=8:d=16",
+    "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-movflags", "frag_keyframe+empty_moov",
+    "-f", "mp4", "pipe:1"], { maxBuffer: 16 * 1024 * 1024 }).toString("base64")
+  async function hashes(options) {
+    const { context } = await setup("claude", ["image"], options)
+    const parts = await context(file("video/mp4", data))
+    return parts.slice(1).map(p => createHash("sha256").update(p.media.source.data, "base64").digest("hex"))
+  }
+  const first = await hashes()
+  for (const result of await Promise.all([hashes(), hashes(), hashes()])) assert.deepEqual(result, first)
+  assert.equal(new Set(first).size, 8)
+  assert.equal(first.length, 8)
+  assert.equal((await hashes({ maxFrames: 3 })).length, 3)
+})
+
+test("Claude caches ten distinct videos, keeps earlier frames and omits only later distinct videos", async () => {
+  const { context } = await setup("claude", ["image"])
+  const videos = Array.from({ length: 11 }, (_, i) => file("video/mp4",
+    Buffer.concat([Buffer.from(clip, "base64"), Buffer.from([i])]).toString("base64")))
+  const first = await context(...videos.slice(0, 10))
+  assert.equal(first.filter(p => p.type === "media").length, 20)
+  const path = process.env.PATH
+  try {
+    process.env.PATH = "/nonexistent"
+    const next = await context(...videos, videos[0])
+    assert.equal(next.filter(p => p.type === "media").length, 22)
+    assert.deepEqual(next.slice(0, first.length), first)
+    assert.match(next[first.length].text, /10 distinct videos/)
+    assert.deepEqual(next.slice(first.length + 1), first.slice(0, 3))
+  } finally {
+    process.env.PATH = path
+  }
+})
+
+test("Claude auxiliary hooks match chat, including named frames from parallel reads", async () => {
+  const { hooks, scope } = await setup("claude", ["image"])
+  async function run(hook) {
+    const content = ["one.mp4", "two.mp4"].map(name => ({
+      type: "tool-result", name: "read", id: name, result: { type: "content", value: [
+        { type: "file", name, mime: "video/mp4", uri: `data:video/mp4;base64,${clip}` },
+      ] },
+    }))
+    const event = { ...scope, messages: [
+      { role: "user", content: [{ ...file(), filename: "start.mp4" }] }, { role: "tool", content },
+    ] }
+    await hooks[hook](event)
+    return event.messages
+  }
+  const chat = await run("context")
+  for (const hook of ["compaction", "generate"]) assert.deepEqual(await run(hook), chat)
+  assert.equal(chat[0].content[1].filename, "start.mp4 frame 1 at 0s.jpg")
+  for (const part of chat[1].content) {
+    assert.equal(part.result.value[1].name, `${part.id} frame 1 at 0s.jpg`)
+    assert.equal(part.result.value[2].name, `${part.id} frame 2 at 0.8s.jpg`)
+  }
+})
+
+test("Claude detection excludes package-only matches, Vertex and unrelated auxiliary requests", async () => {
+  for (const [id, pkg] of [["other", "@opencode/ai/providers/anthropic"], ["claude", "google-vertex"], ["mimo", "chat"]]) {
+    const { hooks, scope } = await setup(id, ["image", "video"], { routes: { [`test/${id}`]: "chat" } }, pkg)
+    for (const hook of id === "mimo" ? ["generate", "compaction"] : ["context", "generate", "compaction"]) {
+      const video = file()
+      const event = { ...scope, messages: [{ role: "user", content: [video] }] }
+      await hooks[hook](event)
+      assert.equal(event.messages[0].content[0], video)
+    }
+  }
+})
+
+test("Claude retries a transient ffmpeg failure within the same step", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "frame-retry-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, "ffmpeg"), `#!/bin/sh
+if [ ! -f "$0.failed" ]; then echo once > "$0.failed"; exit 1; fi
+PATH="\${PATH#*:}" exec ffmpeg "$@"
+`, { mode: 0o700 })
+  const { context } = await setup("claude", ["image"])
+  const path = process.env.PATH
+  try {
+    process.env.PATH = dir + delimiter + path
+    const parts = await context(file())
+    assert.equal(await readFile(join(dir, "ffmpeg.failed"), "utf8"), "once\n")
+    assert.equal(parts[1]?.media.mediaType, "image/jpeg")
+  } finally {
+    process.env.PATH = path
   }
 })
 
